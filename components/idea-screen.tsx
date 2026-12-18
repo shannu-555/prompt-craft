@@ -4,6 +4,9 @@ import { useRef, useState } from "react";
 import type { DomainConfig, UserType } from "@/lib/domains";
 import { USER_TYPE_OPTIONS } from "@/lib/domains";
 
+const MIN_IDEA_LENGTH = 5;
+const MAX_IDEA_LENGTH = 2_000;
+
 interface IdeaScreenProps {
   domain: DomainConfig;
   userType: UserType;
@@ -29,7 +32,12 @@ export function IdeaScreen({
 
   function handleIdeaUpdate(nextValue: string) {
     onIdeaChange(nextValue);
-    if (errorMessage && nextValue.trim().length > 0) {
+    const trimmedLength = nextValue.trim().length;
+    if (
+      errorMessage &&
+      trimmedLength >= MIN_IDEA_LENGTH &&
+      trimmedLength <= MAX_IDEA_LENGTH
+    ) {
       setErrorMessage(null);
     }
   }
@@ -42,13 +50,32 @@ export function IdeaScreen({
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (idea.trim().length === 0) {
+    const trimmedLength = idea.trim().length;
+
+    if (trimmedLength === 0) {
       setErrorMessage(
         "Please write a short idea first so we can build your prompts."
       );
       textareaRef.current?.focus();
       return;
     }
+
+    if (trimmedLength < MIN_IDEA_LENGTH) {
+      setErrorMessage(
+        `Please write at least ${MIN_IDEA_LENGTH} characters so we have enough to work with.`
+      );
+      textareaRef.current?.focus();
+      return;
+    }
+
+    if (trimmedLength > MAX_IDEA_LENGTH) {
+      setErrorMessage(
+        `Please keep your idea under ${MAX_IDEA_LENGTH} characters.`
+      );
+      textareaRef.current?.focus();
+      return;
+    }
+
     setErrorMessage(null);
     onContinue();
   }

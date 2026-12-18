@@ -3,12 +3,52 @@
 import { useEffect, useState } from "react";
 import type { DomainConfig, UserType } from "@/lib/domains";
 import { USER_TYPE_OPTIONS } from "@/lib/domains";
-import type { GeneratedPromptCard } from "@/lib/mock-prompts";
+
+export type PromptVariantKey = "quick" | "detailed" | "askFirst";
+
+export interface StoredPromptItem {
+  title: string;
+  promptText: string;
+}
+
+export interface StoredPromptResults {
+  quick: StoredPromptItem;
+  detailed: StoredPromptItem;
+  askFirst: StoredPromptItem;
+}
+
+interface VariantMeta {
+  key: PromptVariantKey;
+  label: string;
+  subtitle: string;
+  badge: string;
+}
+
+const VARIANT_META: VariantMeta[] = [
+  {
+    key: "quick",
+    label: "Quick",
+    subtitle: "Best for simple, everyday tasks",
+    badge: "Fast",
+  },
+  {
+    key: "detailed",
+    label: "Detailed",
+    subtitle: "Best for important work with clear rules",
+    badge: "Structured",
+  },
+  {
+    key: "askFirst",
+    label: "Ask Me First",
+    subtitle: "Best when your idea is still rough",
+    badge: "Guided",
+  },
+];
 
 interface ResultsScreenProps {
   domain: DomainConfig;
   userType: UserType;
-  cards: GeneratedPromptCard[];
+  results: StoredPromptResults;
   onEditAnswers: () => void;
   onEditIdea: () => void;
   onStartOver: () => void;
@@ -16,7 +56,13 @@ interface ResultsScreenProps {
 
 type CopyState = "idle" | "copied" | "error";
 
-function PromptCard({ card }: { card: GeneratedPromptCard }) {
+function PromptCard({
+  meta,
+  item,
+}: {
+  meta: VariantMeta;
+  item: StoredPromptItem;
+}) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
 
   useEffect(() => {
@@ -36,7 +82,7 @@ function PromptCard({ card }: { card: GeneratedPromptCard }) {
       ) {
         throw new Error("Clipboard API unavailable");
       }
-      await navigator.clipboard.writeText(card.promptText);
+      await navigator.clipboard.writeText(item.promptText);
       setCopyState("copied");
     } catch {
       setCopyState("error");
@@ -48,12 +94,13 @@ function PromptCard({ card }: { card: GeneratedPromptCard }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-xl font-bold text-slate-950">{card.label}</h2>
+            <h2 className="text-xl font-bold text-slate-950">{meta.label}</h2>
             <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-xs font-semibold text-teal-900 ring-1 ring-teal-200">
-              {card.badge}
+              {meta.badge}
             </span>
           </div>
-          <p className="text-sm text-slate-600">{card.subtitle}</p>
+          <p className="text-sm font-medium text-slate-800">{item.title}</p>
+          <p className="text-sm text-slate-600">{meta.subtitle}</p>
         </div>
 
         <button
@@ -82,7 +129,7 @@ function PromptCard({ card }: { card: GeneratedPromptCard }) {
 
       <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
         <pre className="whitespace-pre-wrap break-words font-sans text-base leading-relaxed text-slate-900">
-          {card.promptText}
+          {item.promptText}
         </pre>
       </div>
     </article>
@@ -92,7 +139,7 @@ function PromptCard({ card }: { card: GeneratedPromptCard }) {
 export function ResultsScreen({
   domain,
   userType,
-  cards,
+  results,
   onEditAnswers,
   onEditIdea,
   onStartOver,
@@ -121,8 +168,8 @@ export function ResultsScreen({
       </div>
 
       <div className="space-y-4">
-        {cards.map((card) => (
-          <PromptCard key={card.variant} card={card} />
+        {VARIANT_META.map((meta) => (
+          <PromptCard key={meta.key} meta={meta} item={results[meta.key]} />
         ))}
       </div>
 

@@ -1,13 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { DOMAINS, getDomainById, type UserType } from "@/lib/domains";
-import { buildMockPrompts } from "@/lib/mock-prompts";
 import { DomainScreen } from "./domain-screen";
 import { HomeScreen } from "./home-screen";
 import { IdeaScreen } from "./idea-screen";
 import { QuestionsScreen } from "./questions-screen";
-import { ResultsScreen } from "./results-screen";
+import {
+  ResultsScreen,
+  type StoredPromptItem,
+  type StoredPromptResults,
+} from "./results-screen";
 import { StepProgress, type FlowStep } from "./step-progress";
 import { UserTypeSwitch } from "./user-type-switch";
 
@@ -16,6 +19,7 @@ interface FlowData {
   domainId: string | null;
   idea: string;
   answers: Record<string, string>;
+  results: StoredPromptResults | null;
 }
 
 interface ClientSnapshot {
@@ -24,13 +28,16 @@ interface ClientSnapshot {
   data: FlowData;
 }
 
-const STORAGE_KEY = "prompt-craft-phase2-state";
+const STORAGE_KEY = "prompt-craft-phase4-state";
+const MIN_IDEA_LENGTH = 5;
+const MAX_IDEA_LENGTH = 2_000;
 
 const DEFAULT_DATA: FlowData = {
   userType: "student",
   domainId: null,
   idea: "",
   answers: {},
+  results: null,
 };
 
 const SERVER_SNAPSHOT: ClientSnapshot = {
@@ -66,6 +73,11 @@ function stepToUrl(step: FlowStep): string {
   return step === "home" ? "/" : `/?step=${step}`;
 }
 
+function isIdeaValidLength(idea: string): boolean {
+  const len = idea.trim().length;
+  return len >= MIN_IDEA_LENGTH && len <= MAX_IDEA_LENGTH;
+}
+
 function resolveValidStep(requested: FlowStep, data: FlowData): FlowStep {
   if (requested === "home" || requested === "domain") {
     return requested;
@@ -80,11 +92,48 @@ function resolveValidStep(requested: FlowStep, data: FlowData): FlowStep {
     return "idea";
   }
 
-  if (data.idea.trim().length === 0) {
+  if (!isIdeaValidLength(data.idea)) {
     return "idea";
   }
 
+  if (requested === "results" && !data.results) {
+    return "questions";
+  }
+
   return requested;
+}
+
+function sanitizePromptItem(raw: unknown): StoredPromptItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as { title?: unknown; promptText?: unknown };
+  if (
+    typeof candidate.title !== "string" ||
+    candidate.title.trim().length === 0 ||
+    typeof candidate.promptText !== "string" ||
+    candidate.promptText.trim().length === 0
+  ) {
+    return null;
+  }
+  return {
+    title: candidate.title,
+    promptText: candidate.promptText,
+  };
+}
+
+function sanitizePromptResults(raw: unknown): StoredPromptResults | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as {
+    quick?: unknown;
+    detailed?: unknown;
+    askFirst?: unknown;
+  };
+  const quick = sanitizePromptItem(candidate.quick);
+  const detailed = sanitizePromptItem(candidate.detailed);
+  const askFirst = sanitizePromptItem(candidate.askFirst);
+  if (!quick || !detailed || !askFirst) {
+    return null;
+  }
+  return { quick, detailed, askFirst };
 }
 
 function readStoredData(): FlowData {
@@ -108,8 +157,9 @@ function readStoredData(): FlowData {
         }
       }
     }
+    const results = sanitizePromptResults(parsed.results);
 
-    return { userType, domainId, idea, answers };
+    return { userType, domainId, idea, answers, results };
   } catch {
     return DEFAULT_DATA;
   }
@@ -197,6 +247,22 @@ export function PromptCraftApp() {
     getServerSnapshot
   );
 
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generateError, setGenerateError] = useState<string | null>(null);
+
+  const isGeneratingRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const lastSkipModeRef = useRef(false);
+
+  function abortActiveRequest() {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    isGeneratingRef.current = false;
+    setIsGenerating(false);
+  }
+
   useEffect(() => {
     const current = getClientSnapshot();
     const requested = parseStepFromSearch(window.location.search);
@@ -210,55 +276,86 @@ export function PromptCraftApp() {
         stepToUrl(current.step)
       );
     }
+
+    function handlePopStateAbort() {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      isGeneratingRef.current = false;
+      setIsGenerating(false);
+      setGenerateError(null);
+    }
+
+    window.addEventListener("popstate", handlePopStateAbort);
+    return () => {
+      window.removeEventListener("popstate", handlePopStateAbort);
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+    };
   }, []);
 
   const { isHydrated, step, data } = snapshot;
   const selectedDomain = getDomainById(data.domainId);
   const safeStep = resolveValidStep(step, data);
 
-  const generatedCards = useMemo(() => {
-    if (!selectedDomain || data.idea.trim().length === 0) {
-      return [];
-    }
-    return buildMockPrompts({
-      domain: selectedDomain,
-      userType: data.userType,
-      idea: data.idea,
-      answers: data.answers,
-    });
-  }, [selectedDomain, data.userType, data.idea, data.answers]);
-
   function handleUserTypeChange(nextType: UserType) {
+    abortActiveRequest();
+    setGenerateError(null);
     const current = getClientSnapshot();
     commitSnapshot(
-      { ...current.data, userType: nextType },
+      {
+        ...current.data,
+        userType: nextType,
+        results:
+          current.data.userType === nextType ? current.data.results : null,
+      },
       current.step,
       false
     );
   }
 
   function navigateTo(nextStep: FlowStep) {
+    abortActiveRequest();
+    setGenerateError(null);
     const current = getClientSnapshot();
     commitSnapshot(current.data, nextStep, true);
   }
 
   function handleSelectDomain(domainId: string) {
+    abortActiveRequest();
+    setGenerateError(null);
     const current = getClientSnapshot();
+    const isSameDomain = current.data.domainId === domainId;
     const nextData: FlowData = {
       ...current.data,
       domainId,
-      answers: current.data.domainId === domainId ? current.data.answers : {},
+      answers: isSameDomain ? current.data.answers : {},
+      results: isSameDomain ? current.data.results : null,
     };
     commitSnapshot(nextData, "idea", true);
   }
 
   function handleIdeaChange(nextIdea: string) {
+    setGenerateError(null);
     const current = getClientSnapshot();
-    commitSnapshot({ ...current.data, idea: nextIdea }, current.step, false);
+    commitSnapshot(
+      {
+        ...current.data,
+        idea: nextIdea,
+        results: current.data.idea === nextIdea ? current.data.results : null,
+      },
+      current.step,
+      false
+    );
   }
 
   function handleAnswerChange(questionId: string, value: string) {
+    setGenerateError(null);
     const current = getClientSnapshot();
+    const prevValue = current.data.answers[questionId] ?? "";
     commitSnapshot(
       {
         ...current.data,
@@ -266,6 +363,7 @@ export function PromptCraftApp() {
           ...current.data.answers,
           [questionId]: value,
         },
+        results: prevValue === value ? current.data.results : null,
       },
       current.step,
       false
@@ -273,6 +371,8 @@ export function PromptCraftApp() {
   }
 
   function handleStartOver() {
+    abortActiveRequest();
+    setGenerateError(null);
     const current = getClientSnapshot();
     commitSnapshot(
       {
@@ -280,17 +380,143 @@ export function PromptCraftApp() {
         domainId: null,
         idea: "",
         answers: {},
+        results: null,
       },
       "home",
       true
     );
   }
 
+  async function runGeneration(skipQuestions: boolean) {
+    if (isGeneratingRef.current) {
+      return;
+    }
+
+    const current = getClientSnapshot();
+    const domain = getDomainById(current.data.domainId);
+    if (!domain || !isIdeaValidLength(current.data.idea)) {
+      navigateTo("idea");
+      return;
+    }
+
+    lastSkipModeRef.current = skipQuestions;
+    isGeneratingRef.current = true;
+    setIsGenerating(true);
+    setGenerateError(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const cleanAnswers: Record<string, string> = {};
+    if (!skipQuestions) {
+      for (const question of domain.questions) {
+        const val = current.data.answers[question.id]?.trim();
+        if (val) {
+          cleanAnswers[question.id] = val;
+        }
+      }
+    }
+
+    try {
+      const response = await fetch("/api/generate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          domain: domain.id,
+          userType: current.data.userType,
+          idea: current.data.idea.trim(),
+          answers: cleanAnswers,
+        }),
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      let parsedBody: unknown = null;
+      if (rawText.trim().length > 0) {
+        try {
+          parsedBody = JSON.parse(rawText);
+        } catch {
+          parsedBody = null;
+        }
+      }
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      if (!response.ok) {
+        const errorObj =
+          parsedBody && typeof parsedBody === "object"
+            ? (parsedBody as { error?: unknown; requestId?: unknown })
+            : null;
+        const refSuffix =
+          errorObj && typeof errorObj.requestId === "string"
+            ? ` (Ref: ${errorObj.requestId})`
+            : "";
+
+        if (response.status === 429 || response.status === 503) {
+          setGenerateError(
+            `AI is busy, please try again in a moment.${refSuffix}`
+          );
+          return;
+        }
+
+        if (errorObj && typeof errorObj.error === "string") {
+          setGenerateError(`${errorObj.error}${refSuffix}`);
+          return;
+        }
+
+        setGenerateError(
+          `Could not create prompts right now. Please try again.${refSuffix}`
+        );
+        return;
+      }
+
+      const sanitizedResults = sanitizePromptResults(parsedBody);
+      if (!sanitizedResults) {
+        setGenerateError(
+          "Could not create prompts right now. Please try again."
+        );
+        return;
+      }
+
+      const latest = getClientSnapshot();
+      commitSnapshot(
+        {
+          ...latest.data,
+          results: sanitizedResults,
+        },
+        "results",
+        true
+      );
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
+        return;
+      }
+      setGenerateError(
+        "Could not reach the server. Please check your connection and try again."
+      );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        isGeneratingRef.current = false;
+        setIsGenerating(false);
+      }
+    }
+  }
+
   function canNavigateTo(target: Exclude<FlowStep, "home">): boolean {
     if (target === "domain") return true;
     if (!selectedDomain) return false;
     if (target === "idea") return true;
-    return data.idea.trim().length > 0;
+    if (!isIdeaValidLength(data.idea)) return false;
+    if (target === "questions") return true;
+    return Boolean(data.results);
   }
 
   return (
@@ -366,18 +592,21 @@ export function PromptCraftApp() {
                 domain={selectedDomain}
                 userType={data.userType}
                 answers={data.answers}
+                isLoading={isGenerating}
+                errorMessage={generateError}
                 onAnswerChange={handleAnswerChange}
                 onBack={() => navigateTo("idea")}
-                onSkip={() => navigateTo("results")}
-                onGenerate={() => navigateTo("results")}
+                onSkip={() => void runGeneration(true)}
+                onGenerate={() => void runGeneration(false)}
+                onRetry={() => void runGeneration(lastSkipModeRef.current)}
               />
             ) : null}
 
-            {safeStep === "results" && selectedDomain ? (
+            {safeStep === "results" && selectedDomain && data.results ? (
               <ResultsScreen
                 domain={selectedDomain}
                 userType={data.userType}
-                cards={generatedCards}
+                results={data.results}
                 onEditAnswers={() => navigateTo("questions")}
                 onEditIdea={() => navigateTo("idea")}
                 onStartOver={handleStartOver}
