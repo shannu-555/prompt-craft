@@ -1,13 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { sanitizeRedirectPath } from "@/lib/auth/redirect";
-import {
-  createSupabaseBrowserClient,
-  hasSupabaseBrowserEnv,
-} from "@/lib/db/client";
+import type { PromptVariable } from "@/lib/blanks";
 import { DOMAINS, getDomainById, type UserType } from "@/lib/domains";
-import { AuthControls } from "./auth-controls";
+import { useBrowserAuth } from "@/lib/use-browser-auth";
 import { DomainScreen } from "./domain-screen";
 import { HomeScreen } from "./home-screen";
 import { IdeaScreen } from "./idea-screen";
@@ -17,8 +13,8 @@ import {
   type StoredPromptItem,
   type StoredPromptResults,
 } from "./results-screen";
+import { SiteHeader } from "./site-header";
 import { StepProgress, type FlowStep } from "./step-progress";
-import { UserTypeSwitch } from "./user-type-switch";
 
 interface FlowData {
   userType: UserType;
@@ -109,9 +105,34 @@ function resolveValidStep(requested: FlowStep, data: FlowData): FlowStep {
   return requested;
 }
 
+function sanitizePromptVariables(rawVars: unknown): PromptVariable[] {
+  if (!Array.isArray(rawVars)) return [];
+  const cleaned: PromptVariable[] = [];
+  for (const item of rawVars) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as {
+      name?: unknown;
+      hint?: unknown;
+      example?: unknown;
+    };
+    if (typeof candidate.name !== "string" || !candidate.name.trim()) continue;
+    cleaned.push({
+      name: candidate.name.trim(),
+      hint: typeof candidate.hint === "string" ? candidate.hint.trim() : "",
+      example:
+        typeof candidate.example === "string" ? candidate.example.trim() : "",
+    });
+  }
+  return cleaned;
+}
+
 function sanitizePromptItem(raw: unknown): StoredPromptItem | null {
   if (!raw || typeof raw !== "object") return null;
-  const candidate = raw as { title?: unknown; promptText?: unknown };
+  const candidate = raw as {
+    title?: unknown;
+    promptText?: unknown;
+    variables?: unknown;
+  };
   if (
     typeof candidate.title !== "string" ||
     candidate.title.trim().length === 0 ||
@@ -123,6 +144,7 @@ function sanitizePromptItem(raw: unknown): StoredPromptItem | null {
   return {
     title: candidate.title,
     promptText: candidate.promptText,
+    variables: sanitizePromptVariables(candidate.variables),
   };
 }
 
@@ -264,15 +286,9 @@ export function PromptCraftApp() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
 
-  const [authReady, setAuthReady] = useState(false);
-  const [isSignedIn, setIsSignedIn] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-
   const isGeneratingRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const lastSkipModeRef = useRef(false);
-  const wasSignedInRef = useRef(false);
 
   function abortActiveRequest() {
     if (abortControllerRef.current) {
@@ -282,6 +298,33 @@ export function PromptCraftApp() {
     isGeneratingRef.current = false;
     setIsGenerating(false);
   }
+
+  function resetOnSignOut() {
+    abortActiveRequest();
+    setGenerateError(null);
+    clearStoredData();
+    const currentSnapshot = getClientSnapshot();
+    commitSnapshot(
+      {
+        ...DEFAULT_DATA,
+        userType: currentSnapshot.data.userType,
+      },
+      "home",
+      true
+    );
+  }
+
+  const {
+    authReady,
+    isSignedIn,
+    authBusy,
+    authNotice,
+    clearAuthNotice,
+    signInWithGoogle,
+    signOut,
+  } = useBrowserAuth({
+    onSignedOut: resetOnSignOut,
+  });
 
   useEffect(() => {
     const current = getClientSnapshot();
@@ -301,57 +344,6 @@ export function PromptCraftApp() {
       );
     }
 
-    let unsubscribeAuth: (() => void) | null = null;
-
-    async function initAuth() {
-      if (hasAuthError) {
-        setAuthNotice(
-          "Could not finish Google sign-in. You can keep using Prompt Craft as a guest or try again."
-        );
-      }
-
-      if (!hasSupabaseBrowserEnv()) {
-        setAuthReady(true);
-        return;
-      }
-
-      try {
-        const supabase = createSupabaseBrowserClient();
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        const signedInNow = Boolean(user);
-        wasSignedInRef.current = signedInNow;
-        setIsSignedIn(signedInNow);
-        setAuthReady(true);
-
-        const {
-          data: { subscription },
-        } = supabase.auth.onAuthStateChange((event, session) => {
-          const nextSignedIn = Boolean(session?.user);
-          if (event === "SIGNED_OUT" && wasSignedInRef.current) {
-            clearStoredData();
-            const currentSnapshot = getClientSnapshot();
-            commitSnapshot(
-              {
-                ...DEFAULT_DATA,
-                userType: currentSnapshot.data.userType,
-              },
-              "home",
-              true
-            );
-          }
-          wasSignedInRef.current = nextSignedIn;
-          setIsSignedIn(nextSignedIn);
-        });
-        unsubscribeAuth = () => subscription.unsubscribe();
-      } catch {
-        setAuthReady(true);
-      }
-    }
-
-    void initAuth();
-
     function handlePopStateAbort() {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -365,9 +357,6 @@ export function PromptCraftApp() {
     window.addEventListener("popstate", handlePopStateAbort);
     return () => {
       window.removeEventListener("popstate", handlePopStateAbort);
-      if (unsubscribeAuth) {
-        unsubscribeAuth();
-      }
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
         abortControllerRef.current = null;
@@ -378,80 +367,6 @@ export function PromptCraftApp() {
   const { isHydrated, step, data } = snapshot;
   const selectedDomain = getDomainById(data.domainId);
   const safeStep = resolveValidStep(step, data);
-
-  async function handleSignInWithGoogle() {
-    setAuthNotice(null);
-    if (!hasSupabaseBrowserEnv()) {
-      setAuthNotice(
-        "Google sign-in is not configured in this environment yet."
-      );
-      return;
-    }
-
-    setAuthBusy(true);
-    try {
-      const supabase = createSupabaseBrowserClient();
-      const current = getClientSnapshot();
-      const nextPath = sanitizeRedirectPath(
-        `${window.location.pathname}${window.location.search}`
-      );
-      const callbackUrl = new URL("/auth/callback", window.location.origin);
-      callbackUrl.searchParams.set("next", nextPath);
-      callbackUrl.searchParams.set("user_type", current.data.userType);
-
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: "google",
-        options: {
-          redirectTo: callbackUrl.toString(),
-          scopes: "email profile",
-        },
-      });
-
-      if (error) {
-        setAuthNotice("Could not start Google sign-in. Please try again.");
-        setAuthBusy(false);
-      }
-    } catch {
-      setAuthNotice("Could not start Google sign-in. Please try again.");
-      setAuthBusy(false);
-    }
-  }
-
-  async function handleSignOut() {
-    setAuthNotice(null);
-    abortActiveRequest();
-    setGenerateError(null);
-
-    if (!hasSupabaseBrowserEnv()) {
-      clearStoredData();
-      const current = getClientSnapshot();
-      commitSnapshot(
-        { ...DEFAULT_DATA, userType: current.data.userType },
-        "home",
-        true
-      );
-      return;
-    }
-
-    setAuthBusy(true);
-    try {
-      const supabase = createSupabaseBrowserClient();
-      await supabase.auth.signOut();
-      wasSignedInRef.current = false;
-      setIsSignedIn(false);
-      clearStoredData();
-      const current = getClientSnapshot();
-      commitSnapshot(
-        { ...DEFAULT_DATA, userType: current.data.userType },
-        "home",
-        true
-      );
-    } catch {
-      setAuthNotice("Could not sign out right now. Please try again.");
-    } finally {
-      setAuthBusy(false);
-    }
-  }
 
   function handleUserTypeChange(nextType: UserType) {
     abortActiveRequest();
@@ -673,37 +588,21 @@ export function PromptCraftApp() {
 
   return (
     <div className="min-h-screen bg-[#f7f7f4] text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6">
-          <button
-            type="button"
-            onClick={() => navigateTo("home")}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg px-1 text-left text-lg font-bold tracking-tight text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
-          >
-            <span
-              aria-hidden="true"
-              className="inline-block h-2.5 w-2.5 rounded-full bg-teal-700"
-            />
-            Prompt Craft
-          </button>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <UserTypeSwitch
-              value={data.userType}
-              onChange={handleUserTypeChange}
-              size="compact"
-            />
-            <AuthControls
-              isReady={authReady}
-              isSignedIn={isSignedIn}
-              isBusy={authBusy}
-              userType={data.userType}
-              onSignIn={() => void handleSignInWithGoogle()}
-              onSignOut={() => void handleSignOut()}
-            />
-          </div>
-        </div>
-      </header>
+      <SiteHeader
+        activePage="home"
+        authReady={authReady}
+        isSignedIn={isSignedIn}
+        authBusy={authBusy}
+        userType={data.userType}
+        onUserTypeChange={handleUserTypeChange}
+        onBrandClick={() => navigateTo("home")}
+        onSignIn={() =>
+          void signInWithGoogle({
+            userType: getClientSnapshot().data.userType,
+          })
+        }
+        onSignOut={() => void signOut(resetOnSignOut)}
+      />
 
       <main className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
         {authNotice ? (
@@ -715,7 +614,7 @@ export function PromptCraftApp() {
             <span>{authNotice}</span>
             <button
               type="button"
-              onClick={() => setAuthNotice(null)}
+              onClick={clearAuthNotice}
               className="rounded-lg px-2 py-1 text-xs font-semibold text-amber-950 underline hover:bg-amber-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-800"
             >
               Dismiss
@@ -786,6 +685,13 @@ export function PromptCraftApp() {
                 domain={selectedDomain}
                 userType={data.userType}
                 results={data.results}
+                isSignedIn={isSignedIn}
+                authBusy={authBusy}
+                onRequestSignIn={() =>
+                  void signInWithGoogle({
+                    userType: getClientSnapshot().data.userType,
+                  })
+                }
                 onEditAnswers={() => navigateTo("questions")}
                 onEditIdea={() => navigateTo("idea")}
                 onStartOver={handleStartOver}

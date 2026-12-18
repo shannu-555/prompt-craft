@@ -3,12 +3,27 @@ import "server-only";
 import { GoogleGenAI, type GenerateContentResponse } from "@google/genai";
 import { z } from "zod";
 import {
+  deriveVariablesFromBody,
+  extractBlanksFromPrompt,
+  normalizeBlankName,
+  stripOuterBrackets,
+  type ExtractedBlank,
+  type PromptVariable,
+} from "../blanks";
+import {
   DOMAINS,
   getDomainById,
   USER_TYPE_OPTIONS,
   type DomainConfig,
   type UserType,
 } from "../domains";
+
+export {
+  extractBlanksFromPrompt,
+  normalizeBlankName,
+  type ExtractedBlank,
+  type PromptVariable,
+};
 
 export interface AiGenerationLimits {
   attemptTimeoutMs: number;
@@ -34,22 +49,6 @@ export const AI_GENERATION_LIMITS: AiGenerationLimits = {
 
 const MAX_IDEA_LENGTH = 2_000;
 const MAX_ANSWER_LENGTH = 1_000;
-const MAX_BLANK_LENGTH = 60;
-
-const IGNORED_NON_BLANK_TOKENS = new Set([
-  "citation",
-  "citations",
-  "citation needed",
-  "source",
-  "sources",
-  "source needed",
-  "sic",
-  "ref",
-  "refs",
-  "footnote",
-  "ellipsis",
-  "...",
-]);
 
 export type GenerateErrorCode =
   | "CONFIG_ERROR"
@@ -83,12 +82,6 @@ export class PromptGenerationError extends Error {
     this.code = code;
     this.diagnostic = diagnostic;
   }
-}
-
-export interface PromptVariable {
-  name: string;
-  hint: string;
-  example: string;
 }
 
 export interface GeneratedPromptVariant {
@@ -274,125 +267,19 @@ export function formatDiagnostic(diag: ErrorDiagnostic): string {
   return parts.join(", ");
 }
 
-function stripOuterBrackets(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length > 2) {
-    return trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
-}
-
-/**
- * Canonical key for matching blanks across case, spaces, underscores, and hyphens.
- */
-export function normalizeBlankName(raw: string): string {
-  return stripOuterBrackets(raw)
-    .replace(/[\s_-]+/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
-function isDigitsOnlyBracket(collapsedText: string): boolean {
-  return /^\d+(?:[\s,;-]+\d+)*$/.test(collapsedText);
-}
-
-function isIgnoredNonBlankToken(
-  normKey: string,
-  declaredHints: ReadonlyMap<string, { hint: string; example: string }>
-): boolean {
-  if (declaredHints.has(normKey)) {
-    return false;
-  }
-  return IGNORED_NON_BLANK_TOKENS.has(normKey);
-}
-
-export interface ExtractedBlank {
-  key: string;
-  displayName: string;
-}
-
-export function extractBlanksFromPrompt(
-  promptText: string,
-  declaredVariablesNormalized: ReadonlySet<string> = new Set()
-): Set<string> {
-  const hintMap = new Map<string, { hint: string; example: string }>();
-  for (const key of declaredVariablesNormalized) {
-    hintMap.set(normalizeBlankName(key), { hint: "", example: "" });
-  }
-  return new Set(
-    extractOrderedBlanks(promptText, hintMap).map((blank) => blank.key)
-  );
-}
-
-function extractOrderedBlanks(
-  promptText: string,
-  declaredHints: ReadonlyMap<string, { hint: string; example: string }>
-): ExtractedBlank[] {
-  const ordered: ExtractedBlank[] = [];
-  const seen = new Set<string>();
-  const pattern = /\[([^[\]\r\n]+)\]/g;
-  let match: RegExpExecArray | null;
-
-  while ((match = pattern.exec(promptText)) !== null) {
-    const collapsed = match[1].replace(/\s+/g, " ").trim();
-    if (!collapsed || collapsed.length > MAX_BLANK_LENGTH) {
-      continue;
-    }
-    if (isDigitsOnlyBracket(collapsed)) {
-      continue;
-    }
-
-    const key = normalizeBlankName(collapsed);
-    if (!key || isIgnoredNonBlankToken(key, declaredHints)) {
-      continue;
-    }
-    if (seen.has(key)) {
-      continue;
-    }
-
-    seen.add(key);
-    ordered.push({ key, displayName: collapsed });
-  }
-
-  return ordered;
-}
-
-function defaultHintForBlank(key: string, displayName: string): string {
-  if (key === "paste your text here") {
-    return "Paste the full text you want to work on";
-  }
-  return `Fill in ${displayName}`;
-}
-
-function defaultExampleForBlank(key: string, displayName: string): string {
-  if (key === "paste your text here") {
-    return "Paste your draft or notes here";
-  }
-  return `Your ${displayName}`;
-}
-
 function resolveVariantVariables(
   rawVariant: z.infer<typeof RawPromptVariantSchema>,
   domain: DomainConfig,
   variantKey: "quick" | "detailed" | "askFirst"
 ): GeneratedPromptVariant {
-  const hintMap = new Map<string, { hint: string; example: string }>();
-  for (const item of rawVariant.variables) {
-    const key = normalizeBlankName(item.name);
-    if (!key || hintMap.has(key)) {
-      continue;
-    }
-    hintMap.set(key, {
-      hint: item.hint.trim(),
-      example: item.example.trim(),
-    });
-  }
-
-  const extractedBlanks = extractOrderedBlanks(rawVariant.promptText, hintMap);
+  const variables = deriveVariablesFromBody(
+    rawVariant.promptText,
+    rawVariant.variables
+  );
 
   if (domain.requiresPastedTextBlank) {
-    const hasPasteBlank = extractedBlanks.some(
-      (blank) => blank.key === "paste your text here"
+    const hasPasteBlank = variables.some(
+      (variable) => normalizeBlankName(variable.name) === "paste your text here"
     );
     if (!hasPasteBlank) {
       throw new PromptGenerationError(
@@ -401,21 +288,6 @@ function resolveVariantVariables(
       );
     }
   }
-
-  const variables: PromptVariable[] = extractedBlanks.map((blank) => {
-    const matched = hintMap.get(blank.key);
-    return {
-      name: blank.displayName,
-      hint:
-        matched && matched.hint.length > 0
-          ? matched.hint
-          : defaultHintForBlank(blank.key, blank.displayName),
-      example:
-        matched && matched.example.length > 0
-          ? matched.example
-          : defaultExampleForBlank(blank.key, blank.displayName),
-    };
-  });
 
   return {
     title: rawVariant.title,
