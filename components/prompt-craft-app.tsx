@@ -1,7 +1,13 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { sanitizeRedirectPath } from "@/lib/auth/redirect";
+import {
+  createSupabaseBrowserClient,
+  hasSupabaseBrowserEnv,
+} from "@/lib/db/client";
 import { DOMAINS, getDomainById, type UserType } from "@/lib/domains";
+import { AuthControls } from "./auth-controls";
 import { DomainScreen } from "./domain-screen";
 import { HomeScreen } from "./home-screen";
 import { IdeaScreen } from "./idea-screen";
@@ -173,6 +179,14 @@ function writeStoredData(data: FlowData): void {
   }
 }
 
+function clearStoredData(): void {
+  try {
+    window.sessionStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore storage clear errors in restricted browsing modes.
+  }
+}
+
 function getClientSnapshot(): ClientSnapshot {
   if (cachedClientSnapshot) {
     return cachedClientSnapshot;
@@ -250,9 +264,15 @@ export function PromptCraftApp() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
 
+  const [authReady, setAuthReady] = useState(false);
+  const [isSignedIn, setIsSignedIn] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
   const isGeneratingRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const lastSkipModeRef = useRef(false);
+  const wasSignedInRef = useRef(false);
 
   function abortActiveRequest() {
     if (abortControllerRef.current) {
@@ -265,8 +285,12 @@ export function PromptCraftApp() {
 
   useEffect(() => {
     const current = getClientSnapshot();
+    const searchParams = new URLSearchParams(window.location.search);
+    const hasAuthError = searchParams.has("auth_error");
     const requested = parseStepFromSearch(window.location.search);
+
     if (
+      hasAuthError ||
       current.step !== requested ||
       (window.location.search && requested === "home")
     ) {
@@ -276,6 +300,57 @@ export function PromptCraftApp() {
         stepToUrl(current.step)
       );
     }
+
+    let unsubscribeAuth: (() => void) | null = null;
+
+    async function initAuth() {
+      if (hasAuthError) {
+        setAuthNotice(
+          "Could not finish Google sign-in. You can keep using Prompt Craft as a guest or try again."
+        );
+      }
+
+      if (!hasSupabaseBrowserEnv()) {
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const supabase = createSupabaseBrowserClient();
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        const signedInNow = Boolean(user);
+        wasSignedInRef.current = signedInNow;
+        setIsSignedIn(signedInNow);
+        setAuthReady(true);
+
+        const {
+          data: { subscription },
+        } = supabase.auth.onAuthStateChange((event, session) => {
+          const nextSignedIn = Boolean(session?.user);
+          if (event === "SIGNED_OUT" && wasSignedInRef.current) {
+            clearStoredData();
+            const currentSnapshot = getClientSnapshot();
+            commitSnapshot(
+              {
+                ...DEFAULT_DATA,
+                userType: currentSnapshot.data.userType,
+              },
+              "home",
+              true
+            );
+          }
+          wasSignedInRef.current = nextSignedIn;
+          setIsSignedIn(nextSignedIn);
+        });
+        unsubscribeAuth = () => subscription.unsubscribe();
+      } catch {
+        setAuthReady(true);
+      }
+    }
+
+    void initAuth();
 
     function handlePopStateAbort() {
       if (abortControllerRef.current) {
@@ -290,6 +365,9 @@ export function PromptCraftApp() {
     window.addEventListener("popstate", handlePopStateAbort);
     return () => {
       window.removeEventListener("popstate", handlePopStateAbort);
+      if (unsubscribeAuth) {
+        unsubscribeAuth();
+      }
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
         abortControllerRef.current = null;
@@ -300,6 +378,80 @@ export function PromptCraftApp() {
   const { isHydrated, step, data } = snapshot;
   const selectedDomain = getDomainById(data.domainId);
   const safeStep = resolveValidStep(step, data);
+
+  async function handleSignInWithGoogle() {
+    setAuthNotice(null);
+    if (!hasSupabaseBrowserEnv()) {
+      setAuthNotice(
+        "Google sign-in is not configured in this environment yet."
+      );
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const supabase = createSupabaseBrowserClient();
+      const current = getClientSnapshot();
+      const nextPath = sanitizeRedirectPath(
+        `${window.location.pathname}${window.location.search}`
+      );
+      const callbackUrl = new URL("/auth/callback", window.location.origin);
+      callbackUrl.searchParams.set("next", nextPath);
+      callbackUrl.searchParams.set("user_type", current.data.userType);
+
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: {
+          redirectTo: callbackUrl.toString(),
+          scopes: "email profile",
+        },
+      });
+
+      if (error) {
+        setAuthNotice("Could not start Google sign-in. Please try again.");
+        setAuthBusy(false);
+      }
+    } catch {
+      setAuthNotice("Could not start Google sign-in. Please try again.");
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSignOut() {
+    setAuthNotice(null);
+    abortActiveRequest();
+    setGenerateError(null);
+
+    if (!hasSupabaseBrowserEnv()) {
+      clearStoredData();
+      const current = getClientSnapshot();
+      commitSnapshot(
+        { ...DEFAULT_DATA, userType: current.data.userType },
+        "home",
+        true
+      );
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const supabase = createSupabaseBrowserClient();
+      await supabase.auth.signOut();
+      wasSignedInRef.current = false;
+      setIsSignedIn(false);
+      clearStoredData();
+      const current = getClientSnapshot();
+      commitSnapshot(
+        { ...DEFAULT_DATA, userType: current.data.userType },
+        "home",
+        true
+      );
+    } catch {
+      setAuthNotice("Could not sign out right now. Please try again.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
 
   function handleUserTypeChange(nextType: UserType) {
     abortActiveRequest();
@@ -535,15 +687,42 @@ export function PromptCraftApp() {
             Prompt Craft
           </button>
 
-          <UserTypeSwitch
-            value={data.userType}
-            onChange={handleUserTypeChange}
-            size="compact"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <UserTypeSwitch
+              value={data.userType}
+              onChange={handleUserTypeChange}
+              size="compact"
+            />
+            <AuthControls
+              isReady={authReady}
+              isSignedIn={isSignedIn}
+              isBusy={authBusy}
+              userType={data.userType}
+              onSignIn={() => void handleSignInWithGoogle()}
+              onSignOut={() => void handleSignOut()}
+            />
+          </div>
         </div>
       </header>
 
       <main className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
+        {authNotice ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+          >
+            <span>{authNotice}</span>
+            <button
+              type="button"
+              onClick={() => setAuthNotice(null)}
+              className="rounded-lg px-2 py-1 text-xs font-semibold text-amber-950 underline hover:bg-amber-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-800"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+
         {!isHydrated ? (
           <div className="py-12 text-center text-base text-slate-600">
             Loading...
