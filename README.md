@@ -56,6 +56,24 @@ docs/           Project bible and notes
 - `npm run build` — Build the application for production
 - `npm run start` — Run the production build
 - `npm run lint` — Run ESLint checks
+- `npm test` — Run unit tests with Vitest
+- `npm run test:ai` — Run the 25-case AI evaluation and write `tests/report.md`
+
+### Running Specific AI Evaluation Cases
+
+You can run a subset of cases by ID using `--only` (or `--cases`) or the `ONLY` environment variable (the report will still be written and marked as a partial run):
+
+```bash
+npm run test:ai -- --only wd-5,sum-2,bp-3,bp-5
+```
+
+On Windows PowerShell (where `--` and `--only` are intercepted by PowerShell/npm), use the `ONLY` environment variable or `--cases`:
+
+```powershell
+$env:ONLY="wd-5,sum-2,bp-3,bp-5"; npm run test:ai
+# or:
+npx tsx --conditions=react-server tests/run-ai-eval.ts --only wd-5,sum-2,bp-3,bp-5
+```
 
 ## Project Rules
 
