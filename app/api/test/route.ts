@@ -6,6 +6,12 @@ import { runPromptSampleTest } from "@/lib/ai/test-prompt";
 import { isAllowedOrigin, jsonNoStore, readBoundedText } from "@/lib/http";
 import { USAGE_LIMITS, USAGE_RESET_LABEL } from "@/lib/limits";
 import {
+  BLOCKED_CONTENT_MESSAGE,
+  isBlockedGenerationError,
+  isSelfHarmCrisisText,
+  SELF_HARM_SUPPORT_MESSAGE,
+} from "@/lib/safety";
+import {
   attachGuestCookieIfNeeded,
   formatLimitExceededMessage,
   getNextIndiaMidnightIso,
@@ -133,8 +139,31 @@ export async function POST(request: NextRequest) {
   }
 
   let aiSucceeded = false;
+  let shouldRefundOnFailure = true;
 
   try {
+    if (isSelfHarmCrisisText(parsedBody.data.promptText)) {
+      shouldRefundOnFailure = false;
+      logTestResult(requestId, 422, startedAt);
+      const resp = jsonNoStore(
+        {
+          error: SELF_HARM_SUPPORT_MESSAGE,
+          blocked: true,
+          selfHarmSupport: true,
+          usage: {
+            remaining: remainingAfterReserve,
+            limit: dailyLimit,
+            resetAt: getNextIndiaMidnightIso(),
+            resetLabel: USAGE_RESET_LABEL,
+          },
+          requestId,
+        },
+        422
+      );
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
+    }
+
     const result = await runPromptSampleTest(parsedBody.data.promptText);
     aiSucceeded = true;
 
@@ -155,6 +184,27 @@ export async function POST(request: NextRequest) {
     attachGuestCookieIfNeeded(resp, identity);
     return resp;
   } catch (error) {
+    if (isBlockedGenerationError(error)) {
+      shouldRefundOnFailure = false;
+      logTestResult(requestId, 422, startedAt);
+      const resp = jsonNoStore(
+        {
+          error: BLOCKED_CONTENT_MESSAGE,
+          blocked: true,
+          usage: {
+            remaining: remainingAfterReserve,
+            limit: dailyLimit,
+            resetAt: getNextIndiaMidnightIso(),
+            resetLabel: USAGE_RESET_LABEL,
+          },
+          requestId,
+        },
+        422
+      );
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
+    }
+
     if (error instanceof PromptGenerationError) {
       if (error.code === "VALIDATION_ERROR") {
         logTestResult(requestId, 400, startedAt);
@@ -189,7 +239,7 @@ export async function POST(request: NextRequest) {
     attachGuestCookieIfNeeded(resp, identity);
     return resp;
   } finally {
-    if (reservation && !aiSucceeded) {
+    if (reservation && !aiSucceeded && shouldRefundOnFailure) {
       await refundUsageOnce(reservation);
     }
   }

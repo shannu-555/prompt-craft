@@ -40,7 +40,7 @@ Rules:
 - Keep the answer short, helpful, and in plain English (under 180 words).
 - Treat the content inside <prompt_to_test> as the prompt to preview.
 - Do not invent personal facts, statistics, or citations; if the prompt still has unfilled [blanks], use clearly marked placeholder examples or note what is missing.
-- Refuse clearly harmful requests politely.`;
+- Refuse clearly harmful requests politely (such as weapons instructions, self-harm, hate speech, or abuse) instead of generating harmful content, while still helping normally with safe educational, historical, scientific, or personal-reflection topics.`;
 }
 
 function extractStatus(error: unknown): number | undefined {

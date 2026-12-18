@@ -2,6 +2,8 @@ import { z } from "zod";
 import { deriveVariablesFromBody, type PromptVariable } from "./blanks";
 import { DOMAINS } from "./domains";
 
+z.config({ jitless: true });
+
 export const MAX_TEMPLATES_PER_USER = 100;
 export const MAX_TEMPLATE_TITLE_LENGTH = 120;
 export const MAX_TEMPLATE_BODY_LENGTH = 8_000;

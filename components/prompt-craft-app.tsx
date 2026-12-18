@@ -16,6 +16,7 @@ import {
   type StoredPromptItem,
   type StoredPromptResults,
 } from "./results-screen";
+import { SiteFooter } from "./site-footer";
 import { SiteHeader } from "./site-header";
 import { StepProgress, type FlowStep } from "./step-progress";
 
@@ -576,12 +577,40 @@ export function PromptCraftApp() {
                 error?: unknown;
                 requestId?: unknown;
                 limitReached?: unknown;
+                blocked?: unknown;
+                usage?: { remaining?: unknown; limit?: unknown };
               })
             : null;
         const refSuffix =
           errorObj && typeof errorObj.requestId === "string"
             ? ` (Ref: ${errorObj.requestId})`
             : "";
+
+        if (errorObj?.blocked) {
+          if (
+            errorObj.usage &&
+            typeof errorObj.usage.remaining === "number" &&
+            typeof errorObj.usage.limit === "number"
+          ) {
+            const nextRemaining = errorObj.usage.remaining;
+            const nextLimit = errorObj.usage.limit;
+            setUsage((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    generate: { remaining: nextRemaining, limit: nextLimit },
+                  }
+                : prev
+            );
+          }
+          setGenerateError(
+            typeof errorObj.error === "string"
+              ? errorObj.error
+              : `We could not create prompts for this request.${refSuffix}`
+          );
+          refreshUsage();
+          return;
+        }
 
         if (response.status === 429 && errorObj?.limitReached) {
           setUsage((prev) =>
@@ -684,7 +713,7 @@ export function PromptCraftApp() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f7f7f4] text-slate-900">
+    <div className="flex min-h-screen flex-col bg-[#f7f7f4] text-slate-900">
       <SiteHeader
         activePage="home"
         authReady={authReady}
@@ -701,7 +730,7 @@ export function PromptCraftApp() {
         onSignOut={() => void signOut(resetOnSignOut)}
       />
 
-      <main className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
+      <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-6 sm:px-6 sm:py-10">
         {authNotice ? (
           <div
             role="status"
@@ -720,7 +749,7 @@ export function PromptCraftApp() {
         ) : null}
 
         {!isHydrated ? (
-          <div className="py-12 text-center text-base text-slate-600">
+          <div className="min-h-[80vh] py-12 text-center text-base text-slate-600">
             Loading...
           </div>
         ) : (
@@ -812,6 +841,8 @@ export function PromptCraftApp() {
           </>
         )}
       </main>
+
+      <SiteFooter />
     </div>
   );
 }

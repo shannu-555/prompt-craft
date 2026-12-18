@@ -43,3 +43,8 @@ next-env.d.ts
 
 # ai evaluation report
 tests/report.md
+
+# generated lighthouse and verification reports
+/reports/
+lh-*.json
+*.lighthouse.json

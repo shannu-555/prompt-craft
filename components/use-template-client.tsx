@@ -11,6 +11,7 @@ import { getDomainById } from "@/lib/domains";
 import { trackEvent } from "@/lib/events-client";
 import type { SavedTemplate } from "@/lib/templates";
 import { useBrowserAuth } from "@/lib/use-browser-auth";
+import { SiteFooter } from "./site-footer";
 import { SiteHeader } from "./site-header";
 
 const FLOW_STORAGE_KEY = "prompt-craft-phase4-state";
@@ -179,7 +180,7 @@ export function UseTemplateClient({ templateId }: { templateId: string }) {
     : "";
 
   return (
-    <div className="min-h-screen bg-[#f7f7f4] text-slate-900">
+    <div className="flex min-h-screen flex-col bg-[#f7f7f4] text-slate-900">
       <SiteHeader
         activePage="library"
         authReady={authReady}
@@ -194,7 +195,7 @@ export function UseTemplateClient({ templateId }: { templateId: string }) {
         }
       />
 
-      <main className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
+      <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-6 sm:px-6 sm:py-10">
         {authNotice ? (
           <div
             role="status"
@@ -228,7 +229,7 @@ export function UseTemplateClient({ templateId }: { templateId: string }) {
         </div>
 
         {!authReady ? (
-          <div className="py-12 text-center text-base text-slate-600">
+          <div className="min-h-[80vh] py-12 text-center text-base text-slate-600">
             Loading...
           </div>
         ) : !isSignedIn ? (
@@ -427,6 +428,8 @@ export function UseTemplateClient({ templateId }: { templateId: string }) {
           </section>
         ) : null}
       </main>
+
+      <SiteFooter />
     </div>
   );
 }
