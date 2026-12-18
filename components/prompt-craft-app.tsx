@@ -1,13 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { PromptVariable } from "@/lib/blanks";
 import { DOMAINS, getDomainById, type UserType } from "@/lib/domains";
 import { useBrowserAuth } from "@/lib/use-browser-auth";
 import { DomainScreen } from "./domain-screen";
 import { HomeScreen } from "./home-screen";
 import { IdeaScreen } from "./idea-screen";
-import { QuestionsScreen } from "./questions-screen";
+import {
+  QuestionsScreen,
+  type ClientUsageSummary,
+} from "./questions-screen";
 import {
   ResultsScreen,
   type StoredPromptItem,
@@ -285,6 +288,8 @@ export function PromptCraftApp() {
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
+  const [usage, setUsage] = useState<ClientUsageSummary | null>(null);
+  const [usageRefreshTick, setUsageRefreshTick] = useState(0);
 
   const isGeneratingRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -312,11 +317,13 @@ export function PromptCraftApp() {
       "home",
       true
     );
+    setUsageRefreshTick((t) => t + 1);
   }
 
   const {
     authReady,
     isSignedIn,
+    userId,
     authBusy,
     authNotice,
     clearAuthNotice,
@@ -324,7 +331,56 @@ export function PromptCraftApp() {
     signOut,
   } = useBrowserAuth({
     onSignedOut: resetOnSignOut,
+    onUserChanged: () => {
+      setUsageRefreshTick((t) => t + 1);
+    },
   });
+
+  const refreshUsage = useCallback(() => {
+    setUsageRefreshTick((t) => t + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    const controller = new AbortController();
+
+    async function loadUsage() {
+      try {
+        const response = await fetch("/api/usage", {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok || controller.signal.aborted) {
+          return;
+        }
+        const raw = await response.text();
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as Partial<ClientUsageSummary>;
+        if (
+          parsed.generate &&
+          typeof parsed.generate.remaining === "number" &&
+          typeof parsed.generate.limit === "number" &&
+          parsed.test &&
+          typeof parsed.test.remaining === "number" &&
+          typeof parsed.test.limit === "number" &&
+          typeof parsed.resetLabel === "string"
+        ) {
+          setUsage({
+            isSignedIn: Boolean(parsed.isSignedIn),
+            generate: parsed.generate,
+            test: parsed.test,
+            resetLabel: parsed.resetLabel,
+          });
+        }
+      } catch {
+        // Usage display never blocks page rendering if /api/usage fails.
+      }
+    }
+
+    void loadUsage();
+    return () => controller.abort();
+  }, [authReady, userId, usageRefreshTick]);
 
   useEffect(() => {
     const current = getClientSnapshot();
@@ -516,17 +572,37 @@ export function PromptCraftApp() {
       if (!response.ok) {
         const errorObj =
           parsedBody && typeof parsedBody === "object"
-            ? (parsedBody as { error?: unknown; requestId?: unknown })
+            ? (parsedBody as {
+                error?: unknown;
+                requestId?: unknown;
+                limitReached?: unknown;
+              })
             : null;
         const refSuffix =
           errorObj && typeof errorObj.requestId === "string"
             ? ` (Ref: ${errorObj.requestId})`
             : "";
 
+        if (response.status === 429 && errorObj?.limitReached) {
+          setUsage((prev) =>
+            prev
+              ? { ...prev, generate: { ...prev.generate, remaining: 0 } }
+              : prev
+          );
+          setGenerateError(
+            typeof errorObj.error === "string"
+              ? `${errorObj.error}${refSuffix}`
+              : `Daily limit reached.${refSuffix}`
+          );
+          refreshUsage();
+          return;
+        }
+
         if (response.status === 429 || response.status === 503) {
           setGenerateError(
             `AI is busy, please try again in a moment.${refSuffix}`
           );
+          refreshUsage();
           return;
         }
 
@@ -548,6 +624,27 @@ export function PromptCraftApp() {
         );
         return;
       }
+
+      const bodyWithUsage = parsedBody as {
+        usage?: { remaining?: unknown; limit?: unknown };
+      };
+      if (
+        bodyWithUsage.usage &&
+        typeof bodyWithUsage.usage.remaining === "number" &&
+        typeof bodyWithUsage.usage.limit === "number"
+      ) {
+        const nextRemaining = bodyWithUsage.usage.remaining;
+        const nextLimit = bodyWithUsage.usage.limit;
+        setUsage((prev) =>
+          prev
+            ? {
+                ...prev,
+                generate: { remaining: nextRemaining, limit: nextLimit },
+              }
+            : prev
+        );
+      }
+      refreshUsage();
 
       const latest = getClientSnapshot();
       commitSnapshot(
@@ -672,6 +769,14 @@ export function PromptCraftApp() {
                 answers={data.answers}
                 isLoading={isGenerating}
                 errorMessage={generateError}
+                usage={usage}
+                isSignedIn={isSignedIn}
+                authBusy={authBusy}
+                onRequestSignIn={() =>
+                  void signInWithGoogle({
+                    userType: getClientSnapshot().data.userType,
+                  })
+                }
                 onAnswerChange={handleAnswerChange}
                 onBack={() => navigateTo("idea")}
                 onSkip={() => void runGeneration(true)}
@@ -685,12 +790,19 @@ export function PromptCraftApp() {
                 domain={selectedDomain}
                 userType={data.userType}
                 results={data.results}
+                usage={usage}
                 isSignedIn={isSignedIn}
                 authBusy={authBusy}
                 onRequestSignIn={() =>
                   void signInWithGoogle({
                     userType: getClientSnapshot().data.userType,
                   })
+                }
+                onRefreshUsage={refreshUsage}
+                onUpdateTestUsage={(nextTestBucket) =>
+                  setUsage((prev) =>
+                    prev ? { ...prev, test: nextTestBucket } : prev
+                  )
                 }
                 onEditAnswers={() => navigateTo("questions")}
                 onEditIdea={() => navigateTo("idea")}

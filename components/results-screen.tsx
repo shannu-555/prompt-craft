@@ -1,12 +1,18 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import type { PromptVariable } from "@/lib/blanks";
+import { useEffect, useMemo, useState } from "react";
+import {
+  deriveVariablesFromBody,
+  fillTemplateBlanks,
+  normalizeBlankName,
+  type PromptVariable,
+} from "@/lib/blanks";
 import type { DomainConfig, UserType } from "@/lib/domains";
 import { USER_TYPE_OPTIONS } from "@/lib/domains";
 import { trackEvent } from "@/lib/events-client";
 import type { TemplateVariant } from "@/lib/templates";
+import type { ClientUsageSummary } from "./questions-screen";
 import { TemplateEditor } from "./template-editor";
 
 export type PromptVariantKey = TemplateVariant;
@@ -55,9 +61,12 @@ interface ResultsScreenProps {
   domain: DomainConfig;
   userType: UserType;
   results: StoredPromptResults;
+  usage: ClientUsageSummary | null;
   isSignedIn: boolean;
   authBusy: boolean;
   onRequestSignIn: () => void;
+  onRefreshUsage: () => void;
+  onUpdateTestUsage: (nextTestBucket: { remaining: number; limit: number }) => void;
   onEditAnswers: () => void;
   onEditIdea: () => void;
   onStartOver: () => void;
@@ -69,16 +78,22 @@ function PromptCard({
   domainId,
   meta,
   item,
+  usage,
   isSignedIn,
   authBusy,
   onRequestSignIn,
+  onRefreshUsage,
+  onUpdateTestUsage,
 }: {
   domainId: string;
   meta: VariantMeta;
   item: StoredPromptItem;
+  usage: ClientUsageSummary | null;
   isSignedIn: boolean;
   authBusy: boolean;
   onRequestSignIn: () => void;
+  onRefreshUsage: () => void;
+  onUpdateTestUsage: (nextTestBucket: { remaining: number; limit: number }) => void;
 }) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [showGuestPrompt, setShowGuestPrompt] = useState(false);
@@ -86,6 +101,29 @@ function PromptCard({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedTemplateId, setSavedTemplateId] = useState<string | null>(null);
+
+  const cardVariables = useMemo(
+    () => deriveVariablesFromBody(item.promptText, item.variables ?? []),
+    [item.promptText, item.variables]
+  );
+
+  const [showTestValues, setShowTestValues] = useState(false);
+  const [customTestValues, setCustomTestValues] = useState<
+    Record<string, string>
+  >({});
+  const [isTesting, setIsTesting] = useState(false);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [testSample, setTestSample] = useState<{
+    sampleOutput: string;
+    label: string;
+  } | null>(null);
+
+  const [feedbackId, setFeedbackId] = useState<string | null>(null);
+  const [rating, setRating] = useState<"up" | "down" | null>(null);
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+
+  const testLimitReached = Boolean(usage && usage.test.remaining <= 0);
 
   useEffect(() => {
     if (copyState !== "copied") return;
@@ -183,6 +221,139 @@ function PromptCard({
     }
   }
 
+  async function handleTestPrompt() {
+    if (isTesting || testLimitReached) return;
+    setIsTesting(true);
+    setTestError(null);
+
+    const fillMap: Record<string, string> = {};
+    for (const variable of cardVariables) {
+      const key = normalizeBlankName(variable.name);
+      const userVal = customTestValues[key]?.trim();
+      fillMap[key] = userVal || variable.example;
+    }
+
+    const { filledText } = fillTemplateBlanks(
+      item.promptText,
+      fillMap,
+      cardVariables
+    );
+
+    try {
+      const response = await fetch("/api/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ promptText: filledText }),
+      });
+
+      const raw = await response.text();
+      type TestApiResponse = {
+        sampleOutput?: unknown;
+        label?: unknown;
+        error?: unknown;
+        limitReached?: unknown;
+        usage?: { remaining?: unknown; limit?: unknown };
+      };
+      let parsed: TestApiResponse | null = null;
+      if (raw.trim().length > 0) {
+        try {
+          parsed = JSON.parse(raw) as TestApiResponse;
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (!response.ok) {
+        if (response.status === 429 && parsed?.limitReached && usage) {
+          onUpdateTestUsage({ remaining: 0, limit: usage.test.limit });
+        }
+        setTestError(
+          typeof parsed?.error === "string"
+            ? parsed.error
+            : "Could not run prompt test right now."
+        );
+        onRefreshUsage();
+        return;
+      }
+
+      if (typeof parsed?.sampleOutput !== "string") {
+        setTestError("Could not run prompt test right now.");
+        return;
+      }
+
+      setTestSample({
+        sampleOutput: parsed.sampleOutput,
+        label:
+          typeof parsed.label === "string"
+            ? parsed.label
+            : "Sample - check facts",
+      });
+
+      if (
+        parsed.usage &&
+        typeof parsed.usage.remaining === "number" &&
+        typeof parsed.usage.limit === "number"
+      ) {
+        onUpdateTestUsage({
+          remaining: parsed.usage.remaining,
+          limit: parsed.usage.limit,
+        });
+      } else {
+        onRefreshUsage();
+      }
+    } catch {
+      setTestError("Could not reach the server. Please try again.");
+    } finally {
+      setIsTesting(false);
+    }
+  }
+
+  async function handleRate(nextRating: "up" | "down") {
+    if (feedbackBusy) return;
+    setFeedbackBusy(true);
+    setFeedbackNotice(null);
+
+    try {
+      const response = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          domain: domainId,
+          variant: meta.key,
+          rating: nextRating,
+          ...(feedbackId ? { feedbackId } : {}),
+        }),
+      });
+
+      const raw = await response.text();
+      const parsed = raw
+        ? (JSON.parse(raw) as {
+            feedbackId?: unknown;
+            rating?: unknown;
+            error?: unknown;
+          })
+        : null;
+
+      if (!response.ok) {
+        setFeedbackNotice(
+          typeof parsed?.error === "string"
+            ? parsed.error
+            : "Could not save rating right now."
+        );
+        return;
+      }
+
+      if (typeof parsed?.feedbackId === "string") {
+        setFeedbackId(parsed.feedbackId);
+      }
+      setRating(nextRating);
+    } catch {
+      setFeedbackNotice("Could not save rating right now.");
+    } finally {
+      setFeedbackBusy(false);
+    }
+  }
+
   return (
     <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -200,6 +371,15 @@ function PromptCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={isTesting || testLimitReached}
+            onClick={() => void handleTestPrompt()}
+            className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+          >
+            {isTesting ? "Testing..." : "Test"}
+          </button>
+
           <button
             type="button"
             onClick={handleSaveClick}
@@ -221,6 +401,56 @@ function PromptCard({
           </button>
         </div>
       </div>
+
+      {usage ? (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span>
+            Tests: {usage.test.remaining} of {usage.test.limit} left today
+          </span>
+          {cardVariables.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setShowTestValues((prev) => !prev)}
+              className="font-medium text-teal-800 underline hover:text-teal-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+            >
+              {showTestValues ? "Hide test blanks" : "Customize test blanks"}
+            </button>
+          ) : null}
+        </div>
+      ) : cardVariables.length > 0 ? (
+        <div className="mt-2 flex justify-end text-xs">
+          <button
+            type="button"
+            onClick={() => setShowTestValues((prev) => !prev)}
+            className="font-medium text-teal-800 underline hover:text-teal-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+          >
+            {showTestValues ? "Hide test blanks" : "Customize test blanks"}
+          </button>
+        </div>
+      ) : null}
+
+      {testLimitReached ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-3 flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <span>
+            Daily test limit reached. Resets at {usage?.resetLabel}.
+            {!isSignedIn ? " Sign in for more tests." : ""}
+          </span>
+          {!isSignedIn ? (
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={onRequestSignIn}
+              className="inline-flex min-h-[38px] shrink-0 items-center justify-center rounded-xl bg-teal-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-900"
+            >
+              Sign in with Google
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {copyState === "error" ? (
         <p
@@ -280,6 +510,102 @@ function PromptCard({
         </pre>
       </div>
 
+      {showTestValues && cardVariables.length > 0 ? (
+        <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+          <p className="text-xs font-semibold tracking-wide text-slate-600 uppercase">
+            Sample test values (optional)
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {cardVariables.map((variable) => {
+              const key = normalizeBlankName(variable.name);
+              return (
+                <div key={key} className="space-y-1">
+                  <label
+                    htmlFor={`test-val-${meta.key}-${key}`}
+                    className="block text-xs font-medium text-slate-800"
+                  >
+                    [{variable.name}]
+                  </label>
+                  <input
+                    id={`test-val-${meta.key}-${key}`}
+                    type="text"
+                    value={customTestValues[key] ?? ""}
+                    onChange={(event) =>
+                      setCustomTestValues((prev) => ({
+                        ...prev,
+                        [key]: event.target.value,
+                      }))
+                    }
+                    placeholder={variable.example}
+                    className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-950 placeholder:text-slate-400"
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {testError ? (
+        <p
+          role="alert"
+          className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm font-medium text-red-900"
+        >
+          {testError}
+        </p>
+      ) : null}
+
+      {testSample ? (
+        <div className="mt-4 space-y-2 rounded-xl border border-teal-200 bg-teal-50/50 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-950 ring-1 ring-amber-300">
+              {testSample.label}
+            </span>
+          </div>
+          <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-slate-900">
+            {testSample.sampleOutput}
+          </pre>
+        </div>
+      ) : null}
+
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+        <span className="text-sm text-slate-600">Was this prompt helpful?</span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={feedbackBusy}
+            aria-pressed={rating === "up"}
+            onClick={() => void handleRate("up")}
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+              rating === "up"
+                ? "border-emerald-700 bg-emerald-50 text-emerald-950"
+                : "border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+            }`}
+          >
+            <span aria-hidden="true">👍</span> Helpful
+          </button>
+          <button
+            type="button"
+            disabled={feedbackBusy}
+            aria-pressed={rating === "down"}
+            onClick={() => void handleRate("down")}
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+              rating === "down"
+                ? "border-red-700 bg-red-50 text-red-950"
+                : "border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+            }`}
+          >
+            <span aria-hidden="true">👎</span> Needs work
+          </button>
+        </div>
+      </div>
+
+      {feedbackNotice ? (
+        <p role="status" className="mt-2 text-xs font-medium text-amber-900">
+          {feedbackNotice}
+        </p>
+      ) : null}
+
       {showSaveEditor && isSignedIn ? (
         <TemplateEditor
           heading={`Save "${meta.label}" to your library`}
@@ -304,9 +630,12 @@ export function ResultsScreen({
   domain,
   userType,
   results,
+  usage,
   isSignedIn,
   authBusy,
   onRequestSignIn,
+  onRefreshUsage,
+  onUpdateTestUsage,
   onEditAnswers,
   onEditIdea,
   onStartOver,
@@ -326,8 +655,8 @@ export function ResultsScreen({
           Your 3 ready-to-use prompts
         </h1>
         <p className="text-base leading-relaxed text-slate-700">
-          Pick one to copy into your AI chat tool, or save it as a reusable
-          template. Replace any{" "}
+          Copy a prompt, run a quick sample test, or save it to your library.
+          Replace any{" "}
           <code className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-sm text-slate-900">
             [blanks]
           </code>{" "}
@@ -342,9 +671,12 @@ export function ResultsScreen({
             domainId={domain.id}
             meta={meta}
             item={results[meta.key]}
+            usage={usage}
             isSignedIn={isSignedIn}
             authBusy={authBusy}
             onRequestSignIn={onRequestSignIn}
+            onRefreshUsage={onRefreshUsage}
+            onUpdateTestUsage={onUpdateTestUsage}
           />
         ))}
       </div>

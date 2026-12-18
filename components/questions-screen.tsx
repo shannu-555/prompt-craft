@@ -3,12 +3,28 @@
 import type { DomainConfig, UserType } from "@/lib/domains";
 import { USER_TYPE_OPTIONS } from "@/lib/domains";
 
+export interface UsageBucket {
+  remaining: number;
+  limit: number;
+}
+
+export interface ClientUsageSummary {
+  isSignedIn: boolean;
+  generate: UsageBucket;
+  test: UsageBucket;
+  resetLabel: string;
+}
+
 interface QuestionsScreenProps {
   domain: DomainConfig;
   userType: UserType;
   answers: Record<string, string>;
   isLoading: boolean;
   errorMessage: string | null;
+  usage: ClientUsageSummary | null;
+  isSignedIn: boolean;
+  authBusy: boolean;
+  onRequestSignIn: () => void;
   onAnswerChange: (questionId: string, value: string) => void;
   onBack: () => void;
   onSkip: () => void;
@@ -22,6 +38,10 @@ export function QuestionsScreen({
   answers,
   isLoading,
   errorMessage,
+  usage,
+  isSignedIn,
+  authBusy,
+  onRequestSignIn,
   onAnswerChange,
   onBack,
   onSkip,
@@ -30,10 +50,11 @@ export function QuestionsScreen({
 }: QuestionsScreenProps) {
   const userLabel = USER_TYPE_OPTIONS[userType].label;
   const defaultTone = domain.defaultTone[userType];
+  const generateLimitReached = Boolean(usage && usage.generate.remaining <= 0);
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (isLoading) return;
+    if (isLoading || generateLimitReached) return;
     onGenerate();
   }
 
@@ -120,6 +141,33 @@ export function QuestionsScreen({
           </div>
         ) : null}
 
+        {generateLimitReached ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <p className="text-sm font-medium leading-relaxed text-amber-950">
+              Daily prompt limit reached ({usage?.generate.remaining} of{" "}
+              {usage?.generate.limit} left today). Resets at{" "}
+              {usage?.resetLabel}.
+              {!isSignedIn
+                ? " Sign in with Google for higher daily limits."
+                : ""}
+            </p>
+            {!isSignedIn ? (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={onRequestSignIn}
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center rounded-xl bg-teal-800 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-900 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+              >
+                {authBusy ? "Signing in..." : "Sign in with Google"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {errorMessage && !isLoading ? (
           <div
             role="alert"
@@ -147,22 +195,29 @@ export function QuestionsScreen({
             Back
           </button>
 
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={onSkip}
-              className="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-base font-medium text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
-            >
-              Skip questions
-            </button>
-            <button
-              type="submit"
-              disabled={isLoading}
-              className="inline-flex min-h-[48px] items-center justify-center rounded-xl bg-teal-800 px-6 py-2.5 text-base font-semibold text-white shadow-xs transition-colors hover:bg-teal-900 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
-            >
-              {isLoading ? "Writing your prompts..." : "Create 3 prompts"}
-            </button>
+          <div className="flex flex-col gap-2 sm:items-end">
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <button
+                type="button"
+                disabled={isLoading || generateLimitReached}
+                onClick={onSkip}
+                className="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-base font-medium text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+              >
+                Skip questions
+              </button>
+              <button
+                type="submit"
+                disabled={isLoading || generateLimitReached}
+                className="inline-flex min-h-[48px] items-center justify-center rounded-xl bg-teal-800 px-6 py-2.5 text-base font-semibold text-white shadow-xs transition-colors hover:bg-teal-900 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+              >
+                {isLoading ? "Writing your prompts..." : "Create 3 prompts"}
+              </button>
+            </div>
+            {usage ? (
+              <p className="text-xs font-medium text-slate-600">
+                {usage.generate.remaining} of {usage.generate.limit} left today
+              </p>
+            ) : null}
           </div>
         </div>
       </form>

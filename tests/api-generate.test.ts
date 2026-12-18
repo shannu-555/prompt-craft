@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PromptGenerationError } from "@/lib/ai/generate";
 
 const mockGeneratePrompts = vi.fn();
+const mockResolveUsageIdentity = vi.fn();
+const mockReserveUsageSlot = vi.fn();
+const mockRefundUsageOnce = vi.fn();
 
 vi.mock("@/lib/ai/generate", async () => {
   const actual = await vi.importActual<typeof import("@/lib/ai/generate")>(
@@ -12,6 +15,22 @@ vi.mock("@/lib/ai/generate", async () => {
     ...actual,
     generatePrompts: (...args: Parameters<typeof actual.generatePrompts>) =>
       mockGeneratePrompts(...args),
+  };
+});
+
+vi.mock("@/lib/usage", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/usage")>(
+    "@/lib/usage"
+  );
+  return {
+    ...actual,
+    resolveUsageIdentity: (
+      ...args: Parameters<typeof actual.resolveUsageIdentity>
+    ) => mockResolveUsageIdentity(...args),
+    reserveUsageSlot: (...args: Parameters<typeof actual.reserveUsageSlot>) =>
+      mockReserveUsageSlot(...args),
+    refundUsageOnce: (...args: Parameters<typeof actual.refundUsageOnce>) =>
+      mockRefundUsageOnce(...args),
   };
 });
 
@@ -37,6 +56,26 @@ function makeRequest(
 describe("POST /api/generate", () => {
   beforeEach(() => {
     mockGeneratePrompts.mockReset();
+    mockResolveUsageIdentity.mockReset();
+    mockReserveUsageSlot.mockReset();
+    mockRefundUsageOnce.mockReset();
+
+    mockResolveUsageIdentity.mockResolvedValue({
+      isSignedIn: false,
+      userKey: "g:hashed_guest",
+      ipKey: "ip:hashed_ip",
+      newGuestCookieValue: null,
+    });
+    mockReserveUsageSlot.mockResolvedValue({
+      allowed: true,
+      reservation: {
+        keys: ["g:hashed_guest"],
+        kind: "generate",
+        refunded: false,
+      },
+      remaining: 4,
+      limit: 5,
+    });
   });
 
   it("validates input, trims answers, returns modelUsed with no-store, and logs without user text", async () => {
@@ -77,6 +116,8 @@ describe("POST /api/generate", () => {
       const data = await response.json();
       expect(data.modelUsed).toBe("gemini-2.5-flash");
       expect(data.quick.title).toBe("Quick");
+      expect(data.usage.remaining).toBe(4);
+      expect(mockRefundUsageOnce).not.toHaveBeenCalled();
 
       expect(mockGeneratePrompts).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -148,7 +189,7 @@ describe("POST /api/generate", () => {
     expect(typeof badAnswerJson.requestId).toBe("string");
   });
 
-  it("returns friendly 429/503 and 500 messages with requestId and no raw errors", async () => {
+  it("returns friendly 429/503 and 500 messages and refunds reservation once on failure", async () => {
     mockGeneratePrompts.mockRejectedValueOnce(
       new PromptGenerationError("AI_ERROR", "Rate limit", {
         attempt: 3,
@@ -170,7 +211,9 @@ describe("POST /api/generate", () => {
     const busyJson = await busyResp.json();
     expect(busyJson.error).toBe("AI is busy, please try again in a moment.");
     expect(typeof busyJson.requestId).toBe("string");
+    expect(mockRefundUsageOnce).toHaveBeenCalledTimes(1);
 
+    mockRefundUsageOnce.mockClear();
     mockGeneratePrompts.mockRejectedValueOnce(
       new Error("SENSITIVE_SDK_DETAIL_SHOULD_NOT_LEAK")
     );
@@ -191,5 +234,40 @@ describe("POST /api/generate", () => {
     expect(JSON.stringify(errJson)).not.toContain(
       "SENSITIVE_SDK_DETAIL_SHOULD_NOT_LEAK"
     );
+    expect(mockRefundUsageOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns 429 with reset time when daily limit is reached and refuses safely if limit check fails", async () => {
+    mockReserveUsageSlot.mockResolvedValueOnce({
+      allowed: false,
+      blockedScope: "global",
+      remaining: 0,
+      limit: 5,
+    });
+
+    const cappedResp = await POST(
+      makeRequest({
+        domain: "write-draft",
+        userType: "student",
+        idea: "Write a thank you note",
+      })
+    );
+    expect(cappedResp.status).toBe(429);
+    const cappedJson = await cappedResp.json();
+    expect(cappedJson.limitReached).toBe(true);
+    expect(cappedJson.blockedScope).toBe("global");
+    expect(cappedJson.error).toContain("at capacity today");
+    expect(mockGeneratePrompts).not.toHaveBeenCalled();
+
+    mockReserveUsageSlot.mockRejectedValueOnce(new Error("DB offline"));
+    const failClosedResp = await POST(
+      makeRequest({
+        domain: "write-draft",
+        userType: "student",
+        idea: "Write a thank you note",
+      })
+    );
+    expect(failClosedResp.status).toBe(503);
+    expect(mockGeneratePrompts).not.toHaveBeenCalled();
   });
 });

@@ -7,6 +7,17 @@ import {
 } from "@/lib/ai/generate";
 import { DOMAINS, getDomainById } from "@/lib/domains";
 import { isAllowedOrigin, jsonNoStore, readBoundedText } from "@/lib/http";
+import { USAGE_RESET_LABEL } from "@/lib/limits";
+import {
+  attachGuestCookieIfNeeded,
+  formatLimitExceededMessage,
+  getNextIndiaMidnightIso,
+  refundUsageOnce,
+  reserveUsageSlot,
+  resolveUsageIdentity,
+  type UsageIdentity,
+  type UsageReservation,
+} from "@/lib/usage";
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MIN_IDEA_LENGTH = 5;
@@ -88,10 +99,7 @@ export async function POST(request: NextRequest) {
     parsedJson = bodyResult.text ? JSON.parse(bodyResult.text) : null;
   } catch {
     logRequestResult(requestId, 400, startedAt);
-    return jsonNoStore(
-      { error: "Invalid request format.", requestId },
-      400
-    );
+    return jsonNoStore({ error: "Invalid request format.", requestId }, 400);
   }
 
   const validatedBody = RequestBodySchema.safeParse(parsedJson);
@@ -105,7 +113,10 @@ export async function POST(request: NextRequest) {
   const domainConfig = getDomainById(validatedBody.data.domain);
   if (!domainConfig) {
     logRequestResult(requestId, 400, startedAt);
-    return jsonNoStore({ error: "Please choose a valid domain.", requestId }, 400);
+    return jsonNoStore(
+      { error: "Please choose a valid domain.", requestId },
+      400
+    );
   }
 
   const allowedQuestionIds = new Set(domainConfig.questions.map((q) => q.id));
@@ -114,7 +125,10 @@ export async function POST(request: NextRequest) {
     if (!allowedQuestionIds.has(key)) {
       logRequestResult(requestId, 400, startedAt);
       return jsonNoStore(
-        { error: "One or more answer fields do not match this domain.", requestId },
+        {
+          error: "One or more answer fields do not match this domain.",
+          requestId,
+        },
         400
       );
     }
@@ -122,6 +136,54 @@ export async function POST(request: NextRequest) {
       cleanAnswers[key] = value;
     }
   }
+
+  let identity: UsageIdentity;
+  let reservation: UsageReservation | null = null;
+  let remainingAfterReserve = 0;
+  let dailyLimit = 0;
+
+  try {
+    identity = await resolveUsageIdentity(request);
+    const reserveResult = await reserveUsageSlot(identity, "generate");
+
+    if (!reserveResult.allowed) {
+      const message = formatLimitExceededMessage({
+        kind: "generate",
+        blockedScope: reserveResult.blockedScope,
+        isSignedIn: identity.isSignedIn,
+      });
+      logRequestResult(requestId, 429, startedAt);
+      const resp = jsonNoStore(
+        {
+          error: message,
+          limitReached: true,
+          blockedScope: reserveResult.blockedScope,
+          resetAt: getNextIndiaMidnightIso(),
+          resetLabel: USAGE_RESET_LABEL,
+          requestId,
+        },
+        429
+      );
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
+    }
+
+    reservation = reserveResult.reservation;
+    remainingAfterReserve = reserveResult.remaining;
+    dailyLimit = reserveResult.limit;
+  } catch {
+    // Fail closed if the usage check itself cannot run.
+    logRequestResult(requestId, 503, startedAt);
+    return jsonNoStore(
+      {
+        error: "Could not verify daily limits right now. Please try again.",
+        requestId,
+      },
+      503
+    );
+  }
+
+  let aiSucceeded = false;
 
   try {
     const result = await generatePrompts({
@@ -131,46 +193,65 @@ export async function POST(request: NextRequest) {
       answers: cleanAnswers,
     });
 
+    aiSucceeded = true;
     logRequestResult(requestId, 200, startedAt);
-    return jsonNoStore(
+    const resp = jsonNoStore(
       {
         quick: result.quick,
         detailed: result.detailed,
         askFirst: result.askFirst,
         modelUsed: result.modelUsed,
+        usage: {
+          remaining: remainingAfterReserve,
+          limit: dailyLimit,
+          resetAt: getNextIndiaMidnightIso(),
+          resetLabel: USAGE_RESET_LABEL,
+        },
       },
       200
     );
+    attachGuestCookieIfNeeded(resp, identity);
+    return resp;
   } catch (error) {
     if (error instanceof PromptGenerationError) {
       if (error.code === "VALIDATION_ERROR") {
         logRequestResult(requestId, 400, startedAt);
-        return jsonNoStore(
+        const resp = jsonNoStore(
           { error: "Please check your idea and answers.", requestId },
           400
         );
+        attachGuestCookieIfNeeded(resp, identity);
+        return resp;
       }
 
       const upstreamStatus = error.diagnostic?.status;
       if (upstreamStatus === 429 || upstreamStatus === 503) {
         logRequestResult(requestId, upstreamStatus, startedAt);
-        return jsonNoStore(
+        const resp = jsonNoStore(
           {
             error: "AI is busy, please try again in a moment.",
             requestId,
           },
           upstreamStatus
         );
+        attachGuestCookieIfNeeded(resp, identity);
+        return resp;
       }
     }
 
     logRequestResult(requestId, 500, startedAt);
-    return jsonNoStore(
+    const resp = jsonNoStore(
       {
         error: "Could not create prompts right now. Please try again.",
         requestId,
       },
       500
     );
+    attachGuestCookieIfNeeded(resp, identity);
+    return resp;
+  } finally {
+    if (reservation && !aiSucceeded) {
+      await refundUsageOnce(reservation);
+    }
   }
 }
