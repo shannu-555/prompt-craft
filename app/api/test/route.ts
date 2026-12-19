@@ -13,9 +13,12 @@ import {
 } from "@/lib/safety";
 import {
   attachGuestCookieIfNeeded,
+  formatGlobalCapacityMessage,
   formatLimitExceededMessage,
   getNextIndiaMidnightIso,
+  isProviderFailureForRefund,
   refundUsageOnce,
+  reserveUpstreamCallOrThrow,
   reserveUsageSlot,
   resolveUsageIdentity,
   type UsageIdentity,
@@ -164,7 +167,9 @@ export async function POST(request: NextRequest) {
       return resp;
     }
 
-    const result = await runPromptSampleTest(parsedBody.data.promptText);
+    const result = await runPromptSampleTest(parsedBody.data.promptText, {
+      beforeModelAttempt: reserveUpstreamCallOrThrow,
+    });
     aiSucceeded = true;
 
     logTestResult(requestId, 200, startedAt);
@@ -184,6 +189,8 @@ export async function POST(request: NextRequest) {
     attachGuestCookieIfNeeded(resp, identity);
     return resp;
   } catch (error) {
+    shouldRefundOnFailure = isProviderFailureForRefund(error);
+
     if (isBlockedGenerationError(error)) {
       shouldRefundOnFailure = false;
       logTestResult(requestId, 422, startedAt);
@@ -205,8 +212,30 @@ export async function POST(request: NextRequest) {
       return resp;
     }
 
+    if (
+      error instanceof PromptGenerationError &&
+      error.diagnostic?.errorCode === "GLOBAL_UPSTREAM_CAPACITY"
+    ) {
+      shouldRefundOnFailure = false;
+      logTestResult(requestId, 429, startedAt);
+      const resp = jsonNoStore(
+        {
+          error: formatGlobalCapacityMessage(),
+          limitReached: true,
+          blockedScope: "global",
+          resetAt: getNextIndiaMidnightIso(),
+          resetLabel: USAGE_RESET_LABEL,
+          requestId,
+        },
+        429
+      );
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
+    }
+
     if (error instanceof PromptGenerationError) {
       if (error.code === "VALIDATION_ERROR") {
+        shouldRefundOnFailure = false;
         logTestResult(requestId, 400, startedAt);
         const resp = jsonNoStore(
           { error: "Please check your prompt text.", requestId },

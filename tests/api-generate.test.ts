@@ -124,6 +124,9 @@ describe("POST /api/generate", () => {
           userType: "student",
           idea: secretIdea,
           answers: { reader: "Scholarship committee" },
+        }),
+        expect.objectContaining({
+          beforeModelAttempt: expect.any(Function),
         })
       );
 
@@ -235,6 +238,54 @@ describe("POST /api/generate", () => {
       "SENSITIVE_SDK_DETAIL_SHOULD_NOT_LEAK"
     );
     expect(mockRefundUsageOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("never refunds repeated invalid-output failures and returns 429 on global upstream capacity", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      mockGeneratePrompts.mockRejectedValueOnce(
+        new PromptGenerationError(
+          "OUTPUT_INVALID_ERROR",
+          "Model returned malformed JSON.",
+          {
+            attempt: 2,
+            maxAttempts: 2,
+            errorCode: "OUTPUT_INVALID_ERROR",
+          }
+        )
+      );
+
+      const invalidResp = await POST(
+        makeRequest({
+          domain: "write-draft",
+          userType: "student",
+          idea: "Help me organize my reading notes",
+        })
+      );
+      expect(invalidResp.status).toBe(500);
+    }
+    expect(mockRefundUsageOnce).not.toHaveBeenCalled();
+
+    mockGeneratePrompts.mockRejectedValueOnce(
+      new PromptGenerationError("AI_ERROR", "We're at capacity today.", {
+        attempt: 1,
+        maxAttempts: 1,
+        status: 429,
+        errorCode: "GLOBAL_UPSTREAM_CAPACITY",
+      })
+    );
+    const upstreamCapResp = await POST(
+      makeRequest({
+        domain: "write-draft",
+        userType: "student",
+        idea: "Help me organize my reading notes",
+      })
+    );
+    expect(upstreamCapResp.status).toBe(429);
+    const upstreamCapJson = await upstreamCapResp.json();
+    expect(upstreamCapJson.limitReached).toBe(true);
+    expect(upstreamCapJson.blockedScope).toBe("global");
+    expect(upstreamCapJson.error).toContain("at capacity today");
+    expect(mockRefundUsageOnce).not.toHaveBeenCalled();
   });
 
   it("returns 429 with reset time when daily limit is reached and refuses safely if limit check fails", async () => {

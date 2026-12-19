@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "check-env": "tsx scripts/check-env.ts",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "test:ai": "tsx --conditions=react-server tests/run-ai-eval.ts"
   },
   "dependencies": {
@@ -21,6 +23,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^22.20.8",
     "@types/react": "^19",

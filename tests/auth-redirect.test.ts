@@ -20,6 +20,10 @@ describe("sanitizeRedirectPath", () => {
     expect(sanitizeRedirectPath("/%5cevil.com")).toBe("/");
     expect(sanitizeRedirectPath("/\tevil.com")).toBe("/");
     expect(sanitizeRedirectPath("/auth/callback")).toBe("/");
+    expect(sanitizeRedirectPath(`/${"a".repeat(511)}`)).toBe(
+      `/${"a".repeat(511)}`
+    );
+    expect(sanitizeRedirectPath(`/${"a".repeat(512)}`)).toBe("/");
     expect(sanitizeRedirectPath("")).toBe("/");
     expect(sanitizeRedirectPath(null)).toBe("/");
     expect(sanitizeRedirectPath(undefined)).toBe("/");

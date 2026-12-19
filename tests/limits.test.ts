@@ -42,7 +42,11 @@ import {
   buildScopeEntries,
   extractTrustedClientIp,
   getNextIndiaMidnightIso,
+  GlobalUpstreamCapacityError,
+  hashUsageValue,
+  isProviderFailureForRefund,
   refundUsageOnce,
+  reserveUpstreamCallOrThrow,
   reserveUsageSlot,
   resolveUsageIdentity,
   shouldEnforceIpAndGlobalLimits,
@@ -100,6 +104,9 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
       generatePerDay: 500,
       testPerDay: 250,
     });
+    expect(USAGE_LIMITS.refundsPerIdentityPerDay).toBe(10);
+    expect(USAGE_LIMITS.globalUpstreamCallsPerDay).toBe(1500);
+    expect(USAGE_LIMITS.eventsPerIdentityPerDay).toBe(200);
   });
 
   it("computes the next midnight in Asia/Kolkata accurately", () => {
@@ -177,7 +184,7 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
     vi.unstubAllEnvs();
   });
 
-  it("trusts only Vercel IP headers on Vercel and ignores spoofed x-forwarded-for", () => {
+  it("trusts only Vercel IP headers on Vercel and ignores spoofed x-forwarded-for", async () => {
     process.env.VERCEL = "1";
     const req = makeRequest("http://localhost:3000/api/usage", "GET", undefined, {
       "x-forwarded-for": "9.9.9.9",
@@ -192,6 +199,46 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
       { "x-forwarded-for": "9.9.9.9" }
     );
     expect(extractTrustedClientIp(reqWithoutPlatformIp)).toBeNull();
+
+    // Off Vercel in production: ignore client headers unless TRUSTED_CLIENT_IP_HEADER is set,
+    // and fall back to shared "unknown" IP bucket instead of "127.0.0.1" or skipping IP cap.
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    delete process.env.TRUSTED_CLIENT_IP_HEADER;
+    vi.stubEnv("NODE_ENV", "production");
+
+    const offVercelReq = makeRequest(
+      "http://localhost:3000/api/usage",
+      "GET",
+      undefined,
+      {
+        "x-real-ip": "198.51.100.7",
+        "x-vercel-forwarded-for": "198.51.100.8",
+        "x-forwarded-for": "198.51.100.9",
+      }
+    );
+    expect(extractTrustedClientIp(offVercelReq)).toBeNull();
+
+    mockGetUser.mockResolvedValueOnce({ data: { user: null } });
+    const unknownIpIdentity = await resolveUsageIdentity(offVercelReq);
+    expect(unknownIpIdentity.isUnknownIp).toBe(true);
+    expect(unknownIpIdentity.ipKey).toBe(
+      hashUsageValue("ip", "unknown", "test-usage-hash-secret-32-chars-ok")
+    );
+    const unknownScopes = buildScopeEntries(unknownIpIdentity, "generate");
+    expect(unknownScopes.find((s) => s.scope === "ip")?.limit).toBe(
+      USAGE_LIMITS.unknownIpPerDay.generatePerDay
+    );
+
+    process.env.TRUSTED_CLIENT_IP_HEADER = "cf-connecting-ip";
+    const configuredProxyReq = makeRequest(
+      "http://localhost:3000/api/usage",
+      "GET",
+      undefined,
+      { "cf-connecting-ip": "203.0.113.99" }
+    );
+    expect(extractTrustedClientIp(configuredProxyReq)).toBe("203.0.113.99");
+    vi.unstubAllEnvs();
   });
 
   it("counts signed-in users by user id and guests by signed cookie without storing raw ids", async () => {
@@ -221,6 +268,7 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
     mockRpc.mockResolvedValue({ data: null, error: null });
     const reservation = {
       keys: ["g:abc"],
+      identityKey: "g:abc",
       kind: "generate" as const,
       refunded: false,
     };
@@ -231,7 +279,56 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
     expect(mockRpc).toHaveBeenCalledWith("refund_usage", {
       p_keys: ["g:abc"],
       p_kind: "generate",
+      p_identity_key: "g:abc",
+      p_refund_limit: USAGE_LIMITS.refundsPerIdentityPerDay,
     });
+  });
+
+  it("refunds only provider failures and enforces un-refunded upstream capacity checks", async () => {
+    expect(
+      isProviderFailureForRefund(
+        new PromptGenerationError("AI_ERROR", "Busy", {
+          attempt: 1,
+          maxAttempts: 3,
+          status: 503,
+        })
+      )
+    ).toBe(true);
+    expect(
+      isProviderFailureForRefund(
+        new PromptGenerationError("TIMEOUT_ERROR", "Timed out", {
+          attempt: 1,
+          maxAttempts: 2,
+        })
+      )
+    ).toBe(true);
+    expect(
+      isProviderFailureForRefund(
+        new PromptGenerationError("OUTPUT_INVALID_ERROR", "Bad JSON", {
+          attempt: 2,
+          maxAttempts: 2,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isProviderFailureForRefund(new GlobalUpstreamCapacityError())
+    ).toBe(false);
+
+    mockRpc.mockResolvedValueOnce({ data: [{ allowed: true }], error: null });
+    await expect(reserveUpstreamCallOrThrow()).resolves.toBeUndefined();
+
+    mockRpc.mockResolvedValueOnce({ data: [{ allowed: false }], error: null });
+    await expect(reserveUpstreamCallOrThrow()).rejects.toBeInstanceOf(
+      GlobalUpstreamCapacityError
+    );
+
+    mockRpc.mockResolvedValueOnce({
+      data: null,
+      error: { message: "db error" },
+    });
+    await expect(reserveUpstreamCallOrThrow()).rejects.toBeInstanceOf(
+      GlobalUpstreamCapacityError
+    );
   });
 
   it("returns blockedScope from reserve_usage when atomic check rejects", async () => {

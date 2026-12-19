@@ -25,6 +25,7 @@ const TestPromptInputSchema = z.object({
 
 export interface TestPromptOptions {
   timeoutMs?: number;
+  beforeModelAttempt?: () => Promise<void>;
   callModel?: (params: {
     model: string;
     systemInstruction: string;
@@ -83,6 +84,9 @@ export async function runPromptSampleTest(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      if (options.beforeModelAttempt) {
+        await options.beforeModelAttempt();
+      }
       const response = options.callModel
         ? await options.callModel({
             model: config.model,
@@ -143,7 +147,22 @@ export async function runPromptSampleTest(
         label: "Sample - check facts",
       };
     } catch (error) {
-      if (error instanceof PromptGenerationError && error.code === "CONFIG_ERROR") {
+      if (
+        error instanceof Error &&
+        error.name === "GlobalUpstreamCapacityError"
+      ) {
+        throw new PromptGenerationError("AI_ERROR", error.message, {
+          attempt,
+          maxAttempts: attempt,
+          status: 429,
+          errorCode: "GLOBAL_UPSTREAM_CAPACITY",
+        });
+      }
+      if (
+        error instanceof PromptGenerationError &&
+        (error.code === "CONFIG_ERROR" ||
+          error.diagnostic?.errorCode === "GLOBAL_UPSTREAM_CAPACITY")
+      ) {
         throw error;
       }
       const status = extractStatus(error);

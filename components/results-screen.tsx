@@ -335,10 +335,18 @@ function PromptCard({
         : null;
 
       if (!response.ok) {
+        if (
+          response.status === 403 ||
+          response.status === 429 ||
+          response.status === 503
+        ) {
+          setFeedbackNotice("Can't save your rating right now.");
+          return;
+        }
         setFeedbackNotice(
           typeof parsed?.error === "string"
             ? parsed.error
-            : "Could not save rating right now."
+            : "Can't save your rating right now."
         );
         return;
       }
@@ -348,7 +356,7 @@ function PromptCard({
       }
       setRating(nextRating);
     } catch {
-      setFeedbackNotice("Could not save rating right now.");
+      setFeedbackNotice("Can't save your rating right now.");
     } finally {
       setFeedbackBusy(false);
     }

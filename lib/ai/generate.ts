@@ -120,6 +120,7 @@ export interface GeneratePromptsOptions {
   maxRetryDelayMs?: number;
   model?: string;
   fallbackModel?: string;
+  beforeModelAttempt?: () => Promise<void>;
   callModel?: (params: {
     model: string;
     systemInstruction: string;
@@ -567,8 +568,16 @@ function isAbortOrTimeoutError(error: unknown): boolean {
 function isNonRetryableAiError(error: unknown): boolean {
   if (error instanceof PromptGenerationError) {
     return (
-      error.code === "CONFIG_ERROR" || error.code === "VALIDATION_ERROR"
+      error.code === "CONFIG_ERROR" ||
+      error.code === "VALIDATION_ERROR" ||
+      error.diagnostic?.errorCode === "GLOBAL_UPSTREAM_CAPACITY"
     );
+  }
+  if (
+    error instanceof Error &&
+    error.name === "GlobalUpstreamCapacityError"
+  ) {
+    return true;
   }
   const status = extractHttpStatus(error);
   if (status === 400 || status === 401 || status === 403 || status === 404) {
@@ -618,6 +627,15 @@ function toSafeAiError(
       ? "The AI blocked this response."
       : "The AI returned an empty response.";
     return new PromptGenerationError("OUTPUT_INVALID_ERROR", reason, diagnostic);
+  }
+
+  if (error instanceof Error && error.name === "GlobalUpstreamCapacityError") {
+    return new PromptGenerationError("AI_ERROR", error.message, {
+      attempt,
+      maxAttempts,
+      status: 429,
+      errorCode: "GLOBAL_UPSTREAM_CAPACITY",
+    });
   }
 
   if (error instanceof PromptGenerationError) {
@@ -917,6 +935,9 @@ export async function generatePrompts(
     result: Omit<GeneratedPromptsResult, "modelUsed">;
     meta: { blockedReason?: string; finishReason?: string; emptyReply: boolean };
   }> => {
+    if (options.beforeModelAttempt) {
+      await options.beforeModelAttempt();
+    }
     const rawResult = await runWithTimeout(attemptTimeoutMs, (signal) =>
       options.callModel
         ? options.callModel({

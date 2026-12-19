@@ -9,6 +9,7 @@ import {
 const mockGetUser = vi.fn();
 const mockFrom = vi.fn();
 const mockAdminFrom = vi.fn();
+const mockAdminRpc = vi.fn();
 
 vi.mock("@/lib/db/server", () => ({
   createSupabaseServerClient: async () => ({
@@ -22,6 +23,7 @@ vi.mock("@/lib/db/server", () => ({
 vi.mock("@/lib/db/admin", () => ({
   createSupabaseAdminClient: () => ({
     from: mockAdminFrom,
+    rpc: mockAdminRpc,
   }),
 }));
 
@@ -184,6 +186,11 @@ describe("template and event route security", () => {
   });
 
   it("accepts only copy/save/reuse events and rejects extra fields", async () => {
+    process.env.USAGE_HASH_SECRET = "test-usage-hash-secret-32-chars-ok";
+    mockAdminRpc.mockResolvedValue({
+      data: [{ allowed: true, blocked_scope: null, remaining: 199 }],
+      error: null,
+    });
     mockGetUser.mockResolvedValue({
       data: { user: null },
       error: null,

@@ -51,8 +51,19 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const identity = await resolveUsageIdentity(request);
-    const allowed = await reserveFeedbackSessionSlot(identity);
+    let identity;
+    let allowed: boolean;
+    try {
+      identity = await resolveUsageIdentity(request);
+      allowed = await reserveFeedbackSessionSlot(identity);
+    } catch {
+      // Fail closed if the feedback cap check itself cannot run.
+      return jsonNoStore(
+        { error: "Could not verify feedback limit right now." },
+        503
+      );
+    }
+
     if (!allowed) {
       const resp = jsonNoStore(
         { error: "Feedback limit reached for this session." },

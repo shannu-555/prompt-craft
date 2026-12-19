@@ -5,6 +5,11 @@ import { createSupabaseServerClient } from "@/lib/db/server";
 import { DOMAINS } from "@/lib/domains";
 import { isAllowedOrigin, jsonNoStore, readBoundedText } from "@/lib/http";
 import { TEMPLATE_VARIANTS } from "@/lib/templates";
+import {
+  attachGuestCookieIfNeeded,
+  reserveEventSlot,
+  resolveUsageIdentity,
+} from "@/lib/usage";
 
 const MAX_EVENT_BODY_BYTES = 1024;
 const VALID_DOMAIN_IDS = new Set(DOMAINS.map((domain) => domain.id));
@@ -50,6 +55,17 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    const identity = await resolveUsageIdentity(request);
+    const allowed = await reserveEventSlot(identity);
+    if (!allowed) {
+      const resp = jsonNoStore(
+        { error: "Daily activity tracking limit reached." },
+        429
+      );
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
+    }
+
     let userId: string | null = null;
     try {
       const serverSupabase = await createSupabaseServerClient();
@@ -71,11 +87,16 @@ export async function POST(request: NextRequest) {
     });
 
     if (error) {
-      return jsonNoStore({ error: "Could not record event." }, 500);
+      const resp = jsonNoStore({ error: "Could not record event." }, 500);
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
     }
 
-    return jsonNoStore({ ok: true }, 201);
+    const resp = jsonNoStore({ ok: true }, 201);
+    attachGuestCookieIfNeeded(resp, identity);
+    return resp;
   } catch {
-    return jsonNoStore({ error: "Could not record event." }, 500);
+    // Fail closed if the usage/cap check cannot run.
+    return jsonNoStore({ error: "Could not verify event limits." }, 503);
   }
 }

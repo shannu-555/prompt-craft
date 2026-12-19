@@ -1,8 +1,10 @@
 import type { UserType } from "@/lib/domains";
 
+const MAX_REDIRECT_PATH_LENGTH = 512;
+
 /**
  * Validates that a redirect target stays strictly on this site (relative path).
- * Any protocol-relative, backslash, control-character, or external URL falls back to "/".
+ * Any protocol-relative, backslash, control-character, oversized, or external URL falls back to "/".
  */
 export function sanitizeRedirectPath(
   rawPath: string | null | undefined
@@ -12,6 +14,9 @@ export function sanitizeRedirectPath(
   }
 
   const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_REDIRECT_PATH_LENGTH) {
+    return "/";
+  }
   if (!trimmed.startsWith("/")) {
     return "/";
   }

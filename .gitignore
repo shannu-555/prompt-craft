@@ -48,3 +48,9 @@ tests/report.md
 /reports/
 lh-*.json
 *.lighthouse.json
+
+# playwright
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/

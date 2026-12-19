@@ -16,9 +16,12 @@ import {
 } from "@/lib/safety";
 import {
   attachGuestCookieIfNeeded,
+  formatGlobalCapacityMessage,
   formatLimitExceededMessage,
   getNextIndiaMidnightIso,
+  isProviderFailureForRefund,
   refundUsageOnce,
+  reserveUpstreamCallOrThrow,
   reserveUsageSlot,
   resolveUsageIdentity,
   type UsageIdentity,
@@ -215,12 +218,17 @@ export async function POST(request: NextRequest) {
       return resp;
     }
 
-    const result = await generatePrompts({
-      domain: domainConfig,
-      userType: validatedBody.data.userType,
-      idea: validatedBody.data.idea,
-      answers: cleanAnswers,
-    });
+    const result = await generatePrompts(
+      {
+        domain: domainConfig,
+        userType: validatedBody.data.userType,
+        idea: validatedBody.data.idea,
+        answers: cleanAnswers,
+      },
+      {
+        beforeModelAttempt: reserveUpstreamCallOrThrow,
+      }
+    );
 
     aiSucceeded = true;
     logRequestResult(requestId, 200, startedAt);
@@ -242,6 +250,8 @@ export async function POST(request: NextRequest) {
     attachGuestCookieIfNeeded(resp, identity);
     return resp;
   } catch (error) {
+    shouldRefundOnFailure = isProviderFailureForRefund(error);
+
     if (isBlockedGenerationError(error)) {
       shouldRefundOnFailure = false;
       logRequestResult(requestId, 422, startedAt);
@@ -263,8 +273,30 @@ export async function POST(request: NextRequest) {
       return resp;
     }
 
+    if (
+      error instanceof PromptGenerationError &&
+      error.diagnostic?.errorCode === "GLOBAL_UPSTREAM_CAPACITY"
+    ) {
+      shouldRefundOnFailure = false;
+      logRequestResult(requestId, 429, startedAt);
+      const resp = jsonNoStore(
+        {
+          error: formatGlobalCapacityMessage(),
+          limitReached: true,
+          blockedScope: "global",
+          resetAt: getNextIndiaMidnightIso(),
+          resetLabel: USAGE_RESET_LABEL,
+          requestId,
+        },
+        429
+      );
+      attachGuestCookieIfNeeded(resp, identity);
+      return resp;
+    }
+
     if (error instanceof PromptGenerationError) {
       if (error.code === "VALIDATION_ERROR") {
+        shouldRefundOnFailure = false;
         logRequestResult(requestId, 400, startedAt);
         const resp = jsonNoStore(
           { error: "Please check your idea and answers.", requestId },

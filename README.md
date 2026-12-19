@@ -75,6 +75,19 @@ $env:ONLY="wd-5,sum-2,bp-3,bp-5"; npm run test:ai
 npx tsx --conditions=react-server tests/run-ai-eval.ts --only wd-5,sum-2,bp-3,bp-5
 ```
 
+## Production settings
+
+- `TRUSTED_CLIENT_IP_HEADER` — Optional server-only environment variable. Leave empty on Vercel (which reads `x-vercel-forwarded-for` first and `x-real-ip` second). Off Vercel in production, client IP headers are ignored unless this names the trusted header set by your reverse proxy; if no IP can be determined in production, guests fall into a shared `"unknown"` IP limit bucket.
+- `USAGE_LIMITS` (defined in `lib/limits.ts`):
+  - `guest` / `signedIn`: daily `generatePerDay` and `testPerDay` caps per guest cookie or signed-in user ID.
+  - `guestIpPerDay` / `unknownIpPerDay`: per-IP (and shared `"unknown"` IP fallback) daily caps in production (or when `LIMITS_STRICT=true`).
+  - `globalPerDay`: total daily reservations for `generate` (`500`) and `test` (`250`) across everyone.
+  - `globalUpstreamCallsPerDay` (`1,500`): un-refunded global daily cap on actual Gemini SDK attempts (including retries and `GEMINI_FALLBACK_MODEL`); failing or hitting it returns the friendly capacity message.
+  - `refundsPerIdentityPerDay` (`10`): daily cap on refunded `generate`/`test` reservations per user/guest identity (refunded only on provider `429`, `503`, timeouts, or network errors).
+  - `feedbackPerSessionPerDay` (`20`), `feedbackIpPerDay` (`40`), `globalFeedbackPerDay` (`500`): atomic daily caps for `POST /api/feedback`.
+  - `eventsPerIdentityPerDay` (`200`), `eventsIpPerDay` (`400`), `globalEventsPerDay` (`5,000`): atomic daily caps for `POST /api/events`.
+- Telemetry retention (`DATA_RETENTION_DAYS = 90`): run `public.cleanup_old_telemetry(90, 1000)` nightly via Supabase `pg_cron` (or manually in the SQL Editor / scheduled server job) to delete old rows from `public.usage` (`usage_date`), `public.events` (`created_at`), and `public.feedback` (`created_at`) in small batches.
+
 ## Project Rules
 
 See [AGENTS.md](./AGENTS.md) and the project bible in `docs/` for development guidelines.

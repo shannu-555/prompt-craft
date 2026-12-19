@@ -12,6 +12,7 @@ import {
 } from "./limits";
 
 export type UsageKind = "generate" | "test";
+export type TrackedCounterKind = UsageKind | "feedback" | "event";
 export type UsageScope = "user" | "ip" | "global";
 
 export interface UsageScopeEntry {
@@ -24,11 +25,13 @@ export interface UsageIdentity {
   isSignedIn: boolean;
   userKey: string;
   ipKey: string | null;
+  isUnknownIp?: boolean;
   newGuestCookieValue: string | null;
 }
 
 export interface UsageReservation {
   keys: string[];
+  identityKey?: string;
   kind: UsageKind;
   refunded: boolean;
 }
@@ -62,7 +65,18 @@ export class UsageServiceError extends Error {
   }
 }
 
+export class GlobalUpstreamCapacityError extends Error {
+  constructor(message = formatGlobalCapacityMessage()) {
+    super(message);
+    this.name = "GlobalUpstreamCapacityError";
+  }
+}
+
 const IST_OFFSET_MS = 330 * 60 * 1000;
+
+export function formatGlobalCapacityMessage(): string {
+  return `We're at capacity today. Limits reset at ${USAGE_RESET_LABEL}.`;
+}
 
 export function getNextIndiaMidnightIso(now = new Date()): string {
   const istNow = new Date(now.getTime() + IST_OFFSET_MS);
@@ -147,27 +161,52 @@ export function shouldEnforceIpAndGlobalLimits(): boolean {
   return process.env.LIMITS_STRICT === "true";
 }
 
+function getConfiguredTrustedIpHeader(): string | null {
+  const raw = process.env.TRUSTED_CLIENT_IP_HEADER?.trim().toLowerCase();
+  if (!raw || !/^[a-z0-9-]+$/.test(raw)) {
+    return null;
+  }
+  return raw;
+}
+
 export function extractTrustedClientIp(request: NextRequest): string | null {
-  const vercelForwarded = request.headers
-    .get("x-vercel-forwarded-for")
-    ?.split(",")[0]
-    ?.trim();
-  if (vercelForwarded) {
-    return vercelForwarded;
-  }
-
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) {
-    return realIp;
-  }
-
   const isVercel =
     process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+
   if (isVercel) {
+    const vercelForwarded = request.headers
+      .get("x-vercel-forwarded-for")
+      ?.split(",")[0]
+      ?.trim();
+    if (vercelForwarded) {
+      return vercelForwarded;
+    }
+
+    const realIp = request.headers.get("x-real-ip")?.trim();
+    if (realIp) {
+      return realIp;
+    }
+
     return null;
   }
 
-  return "127.0.0.1";
+  // Off Vercel: trust an IP header ONLY when explicitly configured via TRUSTED_CLIENT_IP_HEADER.
+  const trustedHeader = getConfiguredTrustedIpHeader();
+  if (trustedHeader) {
+    const headerValue = request.headers
+      .get(trustedHeader)
+      ?.split(",")[0]
+      ?.trim();
+    if (headerValue) {
+      return headerValue;
+    }
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    return null;
+  }
+
+  return process.env.LIMITS_STRICT === "true" ? null : "127.0.0.1";
 }
 
 export function attachGuestCookieIfNeeded(
@@ -200,11 +239,21 @@ export async function resolveUsageIdentity(
     userId = null;
   }
 
+  const rawIp = extractTrustedClientIp(request);
+  const enforceStrict = shouldEnforceIpAndGlobalLimits();
+  const isUnknownIp = rawIp === null;
+  const ipKey = rawIp
+    ? hashUsageValue("ip", rawIp, secret)
+    : enforceStrict
+      ? hashUsageValue("ip", "unknown", secret)
+      : null;
+
   if (userId) {
     return {
       isSignedIn: true,
       userKey: hashUsageValue("u", userId, secret),
-      ipKey: null,
+      ipKey,
+      isUnknownIp,
       newGuestCookieValue: null,
     };
   }
@@ -218,22 +267,71 @@ export async function resolveUsageIdentity(
     newGuestCookieValue = signGuestId(guestId, secret);
   }
 
-  const rawIp = extractTrustedClientIp(request);
-  const ipKey = rawIp ? hashUsageValue("ip", rawIp, secret) : null;
-
   return {
     isSignedIn: false,
     userKey: hashUsageValue("g", guestId, secret),
     ipKey,
+    isUnknownIp,
     newGuestCookieValue,
   };
 }
 
 export function buildScopeEntries(
   identity: UsageIdentity,
-  kind: UsageKind
+  kind: TrackedCounterKind
 ): UsageScopeEntry[] {
   const entries: UsageScopeEntry[] = [];
+  const strict = shouldEnforceIpAndGlobalLimits();
+
+  if (kind === "feedback") {
+    entries.push({
+      scope: "user",
+      key: `fb:${identity.userKey}`,
+      limit: USAGE_LIMITS.feedbackPerSessionPerDay,
+    });
+    if (strict) {
+      if (identity.ipKey) {
+        entries.push({
+          scope: "ip",
+          key: `fb:${identity.ipKey}`,
+          limit: identity.isUnknownIp
+            ? USAGE_LIMITS.unknownIpPerDay.feedbackPerDay
+            : USAGE_LIMITS.feedbackIpPerDay,
+        });
+      }
+      entries.push({
+        scope: "global",
+        key: "fb:global:all",
+        limit: USAGE_LIMITS.globalFeedbackPerDay,
+      });
+    }
+    return entries;
+  }
+
+  if (kind === "event") {
+    entries.push({
+      scope: "user",
+      key: `evt:${identity.userKey}`,
+      limit: USAGE_LIMITS.eventsPerIdentityPerDay,
+    });
+    if (strict) {
+      if (identity.ipKey) {
+        entries.push({
+          scope: "ip",
+          key: `evt:${identity.ipKey}`,
+          limit: identity.isUnknownIp
+            ? USAGE_LIMITS.unknownIpPerDay.eventPerDay
+            : USAGE_LIMITS.eventsIpPerDay,
+        });
+      }
+      entries.push({
+        scope: "global",
+        key: "evt:global:all",
+        limit: USAGE_LIMITS.globalEventsPerDay,
+      });
+    }
+    return entries;
+  }
 
   const userLimit = identity.isSignedIn
     ? kind === "generate"
@@ -249,13 +347,16 @@ export function buildScopeEntries(
     limit: userLimit,
   });
 
-  if (shouldEnforceIpAndGlobalLimits()) {
+  if (strict) {
     if (!identity.isSignedIn && identity.ipKey) {
       entries.push({
         scope: "ip",
         key: identity.ipKey,
-        limit:
-          kind === "generate"
+        limit: identity.isUnknownIp
+          ? kind === "generate"
+            ? USAGE_LIMITS.unknownIpPerDay.generatePerDay
+            : USAGE_LIMITS.unknownIpPerDay.testPerDay
+          : kind === "generate"
             ? USAGE_LIMITS.guestIpPerDay.generatePerDay
             : USAGE_LIMITS.guestIpPerDay.testPerDay,
       });
@@ -321,12 +422,96 @@ export async function reserveUsageSlot(
     allowed: true,
     reservation: {
       keys: entries.map((e) => e.key),
+      identityKey: identity.userKey,
       kind,
       refunded: false,
     },
     remaining,
     limit: userLimit,
   };
+}
+
+/**
+ * Checks and increments the un-refunded global Gemini upstream-call counter
+ * right before each real model request (including retries and fallback).
+ * Fails closed with GlobalUpstreamCapacityError if the cap is reached or DB fails.
+ */
+export async function reserveUpstreamCallOrThrow(): Promise<void> {
+  try {
+    const admin = createSupabaseAdminClient();
+    const { data, error } = await admin.rpc("reserve_usage", {
+      p_keys: ["global:upstream"],
+      p_limits: [USAGE_LIMITS.globalUpstreamCallsPerDay],
+      p_scopes: ["global"],
+      p_kind: "upstream_call",
+    });
+
+    if (error || !Array.isArray(data) || data.length === 0) {
+      throw new GlobalUpstreamCapacityError();
+    }
+
+    const row = data[0] as { allowed?: unknown };
+    if (!row.allowed) {
+      throw new GlobalUpstreamCapacityError();
+    }
+  } catch (error) {
+    if (error instanceof GlobalUpstreamCapacityError) {
+      throw error;
+    }
+    throw new GlobalUpstreamCapacityError();
+  }
+}
+
+/**
+ * Refunds only when the failure is clearly a provider/network issue
+ * (429, 503, timeout, or transport failure) — never for invalid, empty,
+ * blocked, validation, config, or capacity rejections.
+ */
+export function isProviderFailureForRefund(error: unknown): boolean {
+  if (error instanceof GlobalUpstreamCapacityError) {
+    return false;
+  }
+
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === "OUTPUT_INVALID_ERROR" ||
+      code === "CONFIG_ERROR" ||
+      code === "VALIDATION_ERROR"
+    ) {
+      return false;
+    }
+    if (code === "TIMEOUT_ERROR") {
+      return true;
+    }
+
+    if ("diagnostic" in error) {
+      const diag = (error as {
+        diagnostic?: { status?: number; errorCode?: string };
+      }).diagnostic;
+      if (diag?.errorCode === "GLOBAL_UPSTREAM_CAPACITY") {
+        return false;
+      }
+      if (diag?.status === 429 || diag?.status === 503) {
+        return true;
+      }
+      if (
+        diag?.errorCode &&
+        /^(RATE_LIMIT|SERVICE_UNAVAILABLE|TIMEOUT_ERROR|TOTAL_TIMEOUT|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|FETCH)/i.test(
+          diag.errorCode
+        )
+      ) {
+        return true;
+      }
+    }
+
+    if (code === "AI_ERROR") {
+      // Upstream SDK/network error without an invalid-output classification.
+      return true;
+    }
+  }
+
+  return error instanceof Error;
 }
 
 export async function refundUsageOnce(
@@ -342,6 +527,8 @@ export async function refundUsageOnce(
     await admin.rpc("refund_usage", {
       p_keys: reservation.keys,
       p_kind: reservation.kind,
+      p_identity_key: reservation.identityKey ?? reservation.keys[0],
+      p_refund_limit: USAGE_LIMITS.refundsPerIdentityPerDay,
     });
   } catch {
     // Refund failures must not crash error responses.
@@ -351,18 +538,39 @@ export async function refundUsageOnce(
 export async function reserveFeedbackSessionSlot(
   identity: UsageIdentity
 ): Promise<boolean> {
+  const entries = buildScopeEntries(identity, "feedback");
   const admin = createSupabaseAdminClient();
-  const feedbackKey = `fb:${identity.userKey}`;
 
   const { data, error } = await admin.rpc("reserve_usage", {
-    p_keys: [feedbackKey],
-    p_limits: [USAGE_LIMITS.feedbackPerSessionPerDay],
-    p_scopes: ["user"],
+    p_keys: entries.map((e) => e.key),
+    p_limits: entries.map((e) => e.limit),
+    p_scopes: entries.map((e) => e.scope),
     p_kind: "feedback",
   });
 
   if (error || !Array.isArray(data) || data.length === 0) {
     throw new UsageServiceError("Could not verify feedback session limit.");
+  }
+
+  const row = data[0] as { allowed?: unknown };
+  return Boolean(row.allowed);
+}
+
+export async function reserveEventSlot(
+  identity: UsageIdentity
+): Promise<boolean> {
+  const entries = buildScopeEntries(identity, "event");
+  const admin = createSupabaseAdminClient();
+
+  const { data, error } = await admin.rpc("reserve_usage", {
+    p_keys: entries.map((e) => e.key),
+    p_limits: entries.map((e) => e.limit),
+    p_scopes: entries.map((e) => e.scope),
+    p_kind: "event",
+  });
+
+  if (error || !Array.isArray(data) || data.length === 0) {
+    throw new UsageServiceError("Could not verify event limit.");
   }
 
   const row = data[0] as { allowed?: unknown };
@@ -449,7 +657,7 @@ export function formatLimitExceededMessage(params: {
   isSignedIn: boolean;
 }): string {
   if (params.blockedScope === "global") {
-    return `We're at capacity today. Limits reset at ${USAGE_RESET_LABEL}.`;
+    return formatGlobalCapacityMessage();
   }
   if (params.blockedScope === "ip") {
     return `Too many requests from this network today. Resets at ${USAGE_RESET_LABEL}.`;

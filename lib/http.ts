@@ -12,19 +12,41 @@ export function jsonNoStore(
   });
 }
 
-export function getExpectedHost(request: NextRequest): string {
-  const forwardedHost = request.headers
-    .get("x-forwarded-host")
-    ?.split(",")[0]
-    ?.trim();
-  if (forwardedHost) {
-    return forwardedHost.toLowerCase();
-  }
-  const hostHeader = request.headers.get("host")?.trim();
+function getAllowedHosts(request: NextRequest): Set<string> {
+  const hosts = new Set<string>();
+
+  const hostHeader = request.headers.get("host")?.trim().toLowerCase();
   if (hostHeader) {
-    return hostHeader.toLowerCase();
+    hosts.add(hostHeader);
+  } else if (request.nextUrl.host) {
+    hosts.add(request.nextUrl.host.toLowerCase());
   }
-  return request.nextUrl.host.toLowerCase();
+
+  const configuredSiteUrl = process.env.NEXT_PUBLIC_SITE_URL?.trim();
+  if (configuredSiteUrl) {
+    try {
+      hosts.add(new URL(configuredSiteUrl).host.toLowerCase());
+    } catch {
+      // Ignore malformed NEXT_PUBLIC_SITE_URL.
+    }
+  }
+
+  if (process.env.NODE_ENV !== "production" && hosts.size > 0) {
+    // Allow localhost <-> 127.0.0.1 equivalence in local development only.
+    for (const h of Array.from(hosts)) {
+      if (h.startsWith("localhost:")) {
+        hosts.add(`127.0.0.1:${h.slice("localhost:".length)}`);
+      } else if (h.startsWith("127.0.0.1:")) {
+        hosts.add(`localhost:${h.slice("127.0.0.1:".length)}`);
+      } else if (h === "localhost") {
+        hosts.add("127.0.0.1");
+      } else if (h === "127.0.0.1") {
+        hosts.add("localhost");
+      }
+    }
+  }
+
+  return hosts;
 }
 
 export function isAllowedOrigin(request: NextRequest): boolean {
@@ -36,12 +58,16 @@ export function isAllowedOrigin(request: NextRequest): boolean {
     return false;
   }
 
-  const expectedHost = getExpectedHost(request);
+  const allowedHosts = getAllowedHosts(request);
+  if (allowedHosts.size === 0) {
+    return false;
+  }
+
   const origin = request.headers.get("origin")?.trim();
   if (origin) {
     try {
       const originHost = new URL(origin).host.toLowerCase();
-      return originHost === expectedHost;
+      return allowedHosts.has(originHost);
     } catch {
       return false;
     }
@@ -51,13 +77,14 @@ export function isAllowedOrigin(request: NextRequest): boolean {
   if (referer) {
     try {
       const refererHost = new URL(referer).host.toLowerCase();
-      return refererHost === expectedHost;
+      return allowedHosts.has(refererHost);
     } catch {
       return false;
     }
   }
 
-  return true;
+  // Fail closed when Origin and Referer are both missing unless Sec-Fetch-Site proves same-origin.
+  return secFetchSite === "same-origin";
 }
 
 export async function readBoundedText(
