@@ -73,11 +73,11 @@ Set these in **Vercel Project -> Settings -> Environment Variables** (names only
 - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — Production Supabase publishable key (must not start with `sb_secret_`).
 - `SUPABASE_SECRET_KEY` — Production Supabase secret key (server-only, must not start with `sb_publishable_`).
 - `USAGE_HASH_SECRET` — Random high-entropy string at least 32 characters long (generate a fresh secret distinct from local dev).
-- `GEMINI_API_KEY` — Server-only Google Gemini API key with billing budget alerts/caps configured in Google Cloud.
+- `GEMINI_API_KEY` — Server-only Google Gemini API key from a **separate Google Cloud project dedicated to production** (never share this project/key with local dev or `npm run test:ai`, or eval runs will consume live free-tier RPD/RPM). Configure billing budget alerts/caps in Google Cloud.
 - `GEMINI_MODEL` — Primary Gemini model name (for example `gemini-2.5-flash`).
 
 ### Optional
-- `GEMINI_FALLBACK_MODEL` — Optional secondary Gemini model tried once if the primary model still returns `503`.
+- `GEMINI_FALLBACK_MODEL` — **Leave unset on the Gemini free tier** so 503 retries do not multiply against the daily free-tier RPD cap. Only set this on a paid tier with an appropriate quota.
 - `TRUSTED_CLIENT_IP_HEADER` — Leave unset on Vercel (Vercel reads `x-vercel-forwarded-for`, then `x-real-ip`).
 
 > **Important (`NEXT_PUBLIC_` build-time inlining):** All variables prefixed with `NEXT_PUBLIC_` (`NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_CONTACT_EMAIL`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`) are compiled directly into the client JavaScript bundle during `next build`. If you change any `NEXT_PUBLIC_` value in Vercel, you **must trigger a fresh build / redeploy** for the change to take effect.

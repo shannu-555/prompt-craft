@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PromptGenerationError } from "@/lib/ai/generate";
-import { USAGE_LIMITS } from "@/lib/limits";
+import { GEMINI_FREE_TIER_RPD, USAGE_LIMITS } from "@/lib/limits";
 
 const mockRpc = vi.fn();
 const mockAdminFrom = vi.fn();
@@ -90,23 +90,85 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
     process.env = originalEnv;
   });
 
-  it("holds expected Phase 7 limits in lib/limits.ts", () => {
+  it("holds expected free-tier limits and safe headroom ratios in lib/limits.ts", () => {
     expect(USAGE_LIMITS.guest).toEqual({ generatePerDay: 5, testPerDay: 3 });
     expect(USAGE_LIMITS.signedIn).toEqual({
-      generatePerDay: 20,
-      testPerDay: 10,
+      generatePerDay: 10,
+      testPerDay: 5,
     });
     expect(USAGE_LIMITS.guestIpPerDay).toEqual({
-      generatePerDay: 30,
-      testPerDay: 15,
+      generatePerDay: 15,
+      testPerDay: 8,
+    });
+    expect(USAGE_LIMITS.unknownIpPerDay).toEqual({
+      generatePerDay: 40,
+      testPerDay: 20,
+      eventPerDay: 500,
+      feedbackPerDay: 100,
     });
     expect(USAGE_LIMITS.globalPerDay).toEqual({
-      generatePerDay: 500,
-      testPerDay: 250,
+      generatePerDay: 140,
+      testPerDay: 50,
     });
     expect(USAGE_LIMITS.refundsPerIdentityPerDay).toBe(10);
-    expect(USAGE_LIMITS.globalUpstreamCallsPerDay).toBe(1500);
+    expect(USAGE_LIMITS.globalUpstreamCallsPerDay).toBe(240);
     expect(USAGE_LIMITS.eventsPerIdentityPerDay).toBe(200);
+
+    // Stay <= half of Google's daily free-tier RPD (IST vs Google reset offset),
+    // and keep planned reservations <= 90% of upstream call budget to leave room for retries.
+    expect(USAGE_LIMITS.globalUpstreamCallsPerDay * 2).toBeLessThanOrEqual(
+      GEMINI_FREE_TIER_RPD
+    );
+    expect(
+      USAGE_LIMITS.globalPerDay.generatePerDay + USAGE_LIMITS.globalPerDay.testPerDay
+    ).toBeLessThanOrEqual(USAGE_LIMITS.globalUpstreamCallsPerDay * 0.9);
+
+    // Every per-identity, per-IP, and unknown-IP cap must stay at or below the matching global cap.
+    expect(USAGE_LIMITS.guest.generatePerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.generatePerDay
+    );
+    expect(USAGE_LIMITS.signedIn.generatePerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.generatePerDay
+    );
+    expect(USAGE_LIMITS.guestIpPerDay.generatePerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.generatePerDay
+    );
+    expect(USAGE_LIMITS.unknownIpPerDay.generatePerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.generatePerDay
+    );
+
+    expect(USAGE_LIMITS.guest.testPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.testPerDay
+    );
+    expect(USAGE_LIMITS.signedIn.testPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.testPerDay
+    );
+    expect(USAGE_LIMITS.guestIpPerDay.testPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.testPerDay
+    );
+    expect(USAGE_LIMITS.unknownIpPerDay.testPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalPerDay.testPerDay
+    );
+
+    expect(USAGE_LIMITS.feedbackPerSessionPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalFeedbackPerDay
+    );
+    expect(USAGE_LIMITS.feedbackIpPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalFeedbackPerDay
+    );
+    expect(USAGE_LIMITS.unknownIpPerDay.feedbackPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalFeedbackPerDay
+    );
+
+    expect(USAGE_LIMITS.eventsPerIdentityPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalEventsPerDay
+    );
+    expect(USAGE_LIMITS.eventsIpPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalEventsPerDay
+    );
+    expect(USAGE_LIMITS.unknownIpPerDay.eventPerDay).toBeLessThanOrEqual(
+      USAGE_LIMITS.globalEventsPerDay
+    );
   });
 
   it("computes the next midnight in Asia/Kolkata accurately", () => {
@@ -174,8 +236,8 @@ describe("usage config, India reset time, signed cookies, and strict limits", ()
       "test"
     );
     expect(strictSignedInScopes.map((s) => [s.scope, s.limit])).toEqual([
-      ["user", 10],
-      ["global", 250],
+      ["user", 5],
+      ["global", 50],
     ]);
 
     delete process.env.LIMITS_STRICT;
@@ -396,6 +458,22 @@ describe("/api/usage, /api/test, and /api/feedback routes", () => {
     expect(setCookie).toContain("pc_gid=");
     expect(setCookie.toLowerCase()).toContain("httponly");
     expect(setCookie.toLowerCase()).toContain("samesite=lax");
+
+    // When global capacity has fewer units left than the user's personal cap,
+    // GET /api/usage clamps remaining to the smaller global remainder.
+    vi.stubEnv("NODE_ENV", "production");
+    mockGetUser.mockResolvedValue({ data: { user: { id: "user-123" } } });
+    mockRpc.mockResolvedValueOnce({
+      data: [{ usage_key: "global:all", generate_count: 138, test_count: 49 }],
+      error: null,
+    });
+    const clampedResp = await usageGET(
+      makeRequest("http://localhost:3000/api/usage", "GET")
+    );
+    const clampedJson = await clampedResp.json();
+    expect(clampedJson.generate).toEqual({ remaining: 2, limit: 10 });
+    expect(clampedJson.test).toEqual({ remaining: 1, limit: 5 });
+    vi.unstubAllEnvs();
   });
 
   it("POST /api/test validates input, labels sample output, and refunds once on AI error", async () => {

@@ -1,27 +1,35 @@
+// Google's Gemini API free tier daily request limit for the configured model.
+// Update this constant if the model or Google Cloud billing plan changes.
+export const GEMINI_FREE_TIER_RPD = 500;
+
+// The Gemini free tier allows 15 requests/minute and 500 requests/day per Google project.
+// Because Prompt Craft resets daily counters at midnight India time (IST) while Google
+// resets on a different daily schedule, globalUpstreamCallsPerDay must stay at or below
+// half of Google's daily quota (500 / 2 = 250), and retries count as separate upstream calls.
 export const USAGE_LIMITS = {
   guest: {
     generatePerDay: 5,
     testPerDay: 3,
   },
   signedIn: {
-    generatePerDay: 20,
-    testPerDay: 10,
+    generatePerDay: 10,
+    testPerDay: 5,
   },
   guestIpPerDay: {
-    generatePerDay: 30,
-    testPerDay: 15,
+    generatePerDay: 15,
+    testPerDay: 8,
   },
   unknownIpPerDay: {
-    generatePerDay: 100,
-    testPerDay: 50,
+    generatePerDay: 40,
+    testPerDay: 20,
     eventPerDay: 500,
     feedbackPerDay: 100,
   },
   globalPerDay: {
-    generatePerDay: 500,
-    testPerDay: 250,
+    generatePerDay: 140,
+    testPerDay: 50,
   },
-  globalUpstreamCallsPerDay: 1_500,
+  globalUpstreamCallsPerDay: 240,
   refundsPerIdentityPerDay: 10,
   feedbackPerSessionPerDay: 20,
   feedbackIpPerDay: 40,

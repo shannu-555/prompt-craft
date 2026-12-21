@@ -79,13 +79,15 @@ npx tsx --conditions=react-server tests/run-ai-eval.ts --only wd-5,sum-2,bp-3,bp
 
 - `TRUSTED_CLIENT_IP_HEADER` — Optional server-only environment variable. Leave empty on Vercel (which reads `x-vercel-forwarded-for` first and `x-real-ip` second). Off Vercel in production, client IP headers are ignored unless this names the trusted header set by your reverse proxy; if no IP can be determined in production, guests fall into a shared `"unknown"` IP limit bucket.
 - `USAGE_LIMITS` (defined in `lib/limits.ts`):
-  - `guest` / `signedIn`: daily `generatePerDay` and `testPerDay` caps per guest cookie or signed-in user ID.
-  - `guestIpPerDay` / `unknownIpPerDay`: per-IP (and shared `"unknown"` IP fallback) daily caps in production (or when `LIMITS_STRICT=true`).
-  - `globalPerDay`: total daily reservations for `generate` (`500`) and `test` (`250`) across everyone.
-  - `globalUpstreamCallsPerDay` (`1,500`): un-refunded global daily cap on actual Gemini SDK attempts (including retries and `GEMINI_FALLBACK_MODEL`); failing or hitting it returns the friendly capacity message.
+  - `GEMINI_FREE_TIER_RPD` (`500`): Gemini API free-tier requests/day reference cap (15 RPM, 500 RPD per Google project). Update if your model or billing tier changes.
+  - `guest` (`5` generate / `3` test) & `signedIn` (`10` generate / `5` test): daily caps per guest cookie or signed-in user ID.
+  - `guestIpPerDay` (`15` generate / `8` test) & `unknownIpPerDay` (`40` generate / `20` test): per-IP (and shared `"unknown"` IP fallback) daily caps in production (or when `LIMITS_STRICT=true`).
+  - `globalPerDay`: total daily reservations for `generate` (`140`) and `test` (`50`) across everyone.
+  - `globalUpstreamCallsPerDay` (`240`): un-refunded global daily cap on actual Gemini SDK attempts (including retries). Kept at or below half of Google's 500 RPD limit because the app day resets at midnight IST while Google's free-tier quota resets on a different schedule; failing or hitting it returns the friendly capacity message.
   - `refundsPerIdentityPerDay` (`10`): daily cap on refunded `generate`/`test` reservations per user/guest identity (refunded only on provider `429`, `503`, timeouts, or network errors).
   - `feedbackPerSessionPerDay` (`20`), `feedbackIpPerDay` (`40`), `globalFeedbackPerDay` (`500`): atomic daily caps for `POST /api/feedback`.
   - `eventsPerIdentityPerDay` (`200`), `eventsIpPerDay` (`400`), `globalEventsPerDay` (`5,000`): atomic daily caps for `POST /api/events`.
+- **Separate Gemini project & keys**: Keep the production `GEMINI_API_KEY` in a separate Google Cloud project from local dev/eval work. Never run `npm run test:ai` with the production key, and leave `GEMINI_FALLBACK_MODEL` unset on the free tier.
 - Telemetry retention (`DATA_RETENTION_DAYS = 90`): run `public.cleanup_old_telemetry(90, 1000)` nightly via Supabase `pg_cron` (or manually in the SQL Editor / scheduled server job) to delete old rows from `public.usage` (`usage_date`), `public.events` (`created_at`), and `public.feedback` (`created_at`) in small batches.
 
 ## Project Rules
